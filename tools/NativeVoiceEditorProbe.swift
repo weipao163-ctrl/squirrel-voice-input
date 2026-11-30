@@ -23,7 +23,7 @@ private final class FakeVoiceSession:VoiceSession {
   init(identity:VoiceIdentity,update:@escaping(VoiceUpdate,VoiceDiagnosticSnapshot)->Void) {
     self.identity=identity; self.update=update
   }
-  func start(key:String) { starts += 1; startedKey=key }
+  func start(key:String?) { starts += 1; startedKey=key }
   func release(at:TimeInterval,cause:VoiceStopCause) { releases.append(cause) }
   func cancel() { cancellations += 1; finish(.cancelled) }
   func renewLease() { leases += 1 }
@@ -162,6 +162,7 @@ private final class FakeVoiceSession:VoiceSession {
       probeFactory:{ _,_,completion in
         let task=FakeConnectionProbe(); probeTasks.append(task); probeResults.append(completion); return task
       })
+    connectionModel.draft.voice.model = .streaming
     connectionModel.draft.voice.region = .beijing; connectionModel.draft.voice.workspace="ws-fixture"
     connectionModel.checkConnectionAutomatically()
     check("incomplete_credentials_do_not_connect",probeTasks.isEmpty)
@@ -179,7 +180,7 @@ private final class FakeVoiceSession:VoiceSession {
     connectionModel.newKey="unsafe\nfixture"; connectionModel.checkConnectionAutomatically()
     check("invalid_header_is_local_error_without_token_echo",probeTasks.count == 3 && connectionModel.connectionError != nil && !connectionModel.connectionStatus.contains("unsafe"))
     let keyReadBase=base.appendingPathComponent("key-read-fixture")
-    var keySettings=Settings(); keySettings.voice.credentialReference=UUID().uuidString
+    var keySettings=Settings(); keySettings.voice.model = .streaming; keySettings.voice.credentialReference=UUID().uuidString
     _ = try SettingsStore(url:keyReadBase.appendingPathComponent("settings.json")).save(keySettings)
     let readGate=DispatchSemaphore(value:0)
     var pendingProbeCount=0
@@ -542,6 +543,36 @@ private final class FakeVoiceSession:VoiceSession {
     providerCheck.checkConnectionAutomatically()
     check("legacy_doubao_mode_rechecks_with_app_and_access_headers",providerProbes.count == 3 && providerProbes[1].cancelled && probeHeaders.last?["X-Api-App-Key"] == "12345" && probeHeaders.last?["X-Api-Access-Key"] == "fixture-doubao-api" && probeHeaders.last?["X-Api-Key"] == nil)
     providerCheck.stopAll(cancel:true)
+    // A local selection can coexist with saved credentials from older cloud configurations.
+    let localBase = base.appendingPathComponent("apple-provider-fixture")
+    var localSettings = Settings()
+    localSettings.voice.enabled = true
+    localSettings.voice.binding = TriggerBinding(codes:[58])
+    localSettings.voice.credentialReference = UUID().uuidString
+    localSettings.voice.doubao.credentialReference = UUID().uuidString
+    let localSaved = try SettingsStore(url:localBase.appendingPathComponent("settings.json")).save(localSettings)
+    let localKeyReads = LockedReadCount(), localCloudChecks = LockedReadCount()
+    var localSessions:[FakeVoiceSession] = [], localModes:[Bool] = [], localModels:[VoiceModel] = []
+    let localModel = HelperModel(baseDirectory:localBase, credentialLoader:{ _ in
+      _ = localKeyReads.next(); return "fixture-cloud-only"
+    }, probeFactory:{ _,_,_ in
+      _ = localCloudChecks.next(); return FakeConnectionProbe()
+    }, sessionFactory:{ identity,settings,test,_,_,update in
+      let session = FakeVoiceSession(identity:identity,update:update)
+      localSessions.append(session); localModels.append(settings.model); localModes.append(test)
+      return session
+    })
+    localModel.checkConnectionAutomatically()
+    localModel.retrySavedCredentialIfNeeded()
+    let localID = VoiceIdentity(generation:103)
+    localModel.begin(try Wire.encode(VoiceRequest(identity:localID,revision:localSaved.revision,pressUptime:ProcessInfo.processInfo.systemUptime)))
+    RunLoop.main.run(until:Date(timeIntervalSinceNow:0.06))
+    check("default_apple_production_session_needs_no_key", localSessions.count == 1 && localSessions.first?.starts == 1 && localSessions.first?.startedKey == nil)
+    localSessions.first?.finish(.ready)
+    localModel.testHold(cloud:true,action:.start(UUID()))
+    check("apple_settings_test_uses_selected_local_session", localModels == [.appleLocal,.appleLocal] && localModes == [false,true] && localSessions.last?.startedKey == nil)
+    check("apple_never_loads_cloud_keys_or_opens_auth_probe", localKeyReads.value == 0 && localCloudChecks.value == 0)
+    localModel.stopAll(cancel:true)
     model.testEditorController.restoreFocusIfNeeded()
     let preview=EnhancementPreview(title:"离线浮窗布局测试",dismissInterval:0.05)
     let previewID=VoiceIdentity(generation:0)
@@ -663,6 +694,7 @@ private final class FakeVoiceSession:VoiceSession {
     let old=prepare("原文",NSRange(location:2,length:0)); _=prepare("原文",NSRange(location:2,length:0))
     render(old,.ready,"旧结果",true)
     check("foreign_session_cannot_write_editor",editor.string == "原文")
+    model.draft.voice.model = .streaming
     check("missing_api_key_is_not_ready",model.editorVoiceReadiness?.contains("API Key") == true)
     model.stopAll(cancel:true); model.testEditorController.detach(editor); window.orderOut(nil)
     let result:[String:Any]=["checks":checks,"status":checks.allSatisfy{$0["passed"] as? Bool == true} ? "PASS" : "FAIL",

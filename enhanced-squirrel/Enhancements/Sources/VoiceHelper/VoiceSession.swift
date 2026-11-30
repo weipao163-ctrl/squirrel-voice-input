@@ -12,7 +12,7 @@ protocol VoiceAudioCapture: AnyObject {
 // owns the microphone and transport. Native regression probes replace only
 // that boundary, so they can exercise real Helper commands without uploading.
 protocol VoiceSession:AnyObject {
-  func start(key:String)
+  func start(key:String?)
   func release(at:TimeInterval,cause:VoiceStopCause)
   func cancel()
   func renewLease()

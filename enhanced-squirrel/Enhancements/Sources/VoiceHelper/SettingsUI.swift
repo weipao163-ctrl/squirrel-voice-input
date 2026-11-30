@@ -83,7 +83,7 @@ struct HoldButton: NSViewRepresentable {
     override init(frame:NSRect) {
       super.init(frame:frame)
       setAccessibilityElement(true); setAccessibilityRole(.button)
-      setAccessibilityHelp("用 Tab 聚焦后按住空格开始测试，松开停止；Esc 取消。云测试会上传音频且可能计费。不是单击切换录音。")
+      setAccessibilityHelp("用 Tab 聚焦后按住空格开始测试，松开停止，Esc 取消。")
       setAccessibilityValue("空闲")
       toolTip = "鼠标按住，或 Tab 聚焦后按住空格；松开即停止，Esc 取消。"
     }
@@ -204,7 +204,7 @@ struct DiagnosticSettingsView:View {
       if let value=model.diagnostic {
         GroupBox("实际会话") {
           VStack(alignment:.leading,spacing:6) {
-            Text(value.mode == .production ? "生产会话；上屏仍由输入法校验原目标" : "设置页云测试；绝不向外部应用上屏")
+            Text(value.mode == .production ? "生产会话；上屏仍由输入法校验原目标" : "设置页语音测试，结果显示在当前窗口")
             Text(value.revision.map { "已保存配置快照：版本 \($0)" } ?? "使用未保存测试表单快照")
             Text("Helper 状态：\(value.phase.title)")
             Text("计时起点：\(value.origin == .physicalPress ? "前端真实按下时间" : "Helper 本地会话开始（非物理按下延迟）")")
@@ -397,12 +397,21 @@ struct SettingsView: View {
               .accessibilityIdentifier("voiceMouseHoldSeconds")
               .accessibilityValue(String(format:"%.1f 秒",model.draft.voice.mouseHoldSeconds))
             Text("启动时间可设为 0.1～3.0 秒，每次调整 0.1 秒。保存后从下一次完整按压生效：在普通输入框内按住左键达到设定时间开始说话，松开结束。短按、拖选和按钮不触发；微信内自动停用左键触发，键盘热键照常使用。需要输入法焦点检测权限。").font(.caption).foregroundStyle(.secondary)
-            Text(model.draft.voice.model.isDoubao ? "推理提供方：火山引擎豆包语音" : "推理提供方：阿里云百炼")
             Picker("识别模型",selection:$model.draft.voice.model) {
               ForEach(VoiceModel.allCases,id:\.self) { value in
                 Text(value.title).tag(value)
               }
             }.accessibilityIdentifier("voiceModelPicker")
+            if model.draft.voice.model.isLocal {
+              Text("普通话在这台 Mac 上识别。首次使用可能需要下载 Apple 语音资源。").font(.caption)
+              Text(model.appleLocalReadinessMessage).font(.caption)
+                .accessibilityIdentifier("appleLocalReadiness")
+                .onAppear { model.checkAppleLocalReadiness() }
+              Button("准备 Apple 本地语音") { model.checkAppleLocalReadiness(prepare:true) }
+                .accessibilityIdentifier("appleLocalPrepare")
+            } else {
+              Text(model.draft.voice.model.isDoubao ? "推理提供方：火山引擎豆包语音" : "推理提供方：阿里云百炼")
+            }
             if model.draft.voice.model.supportsNativePolish {
               Toggle("原生润色",isOn:Binding(get:{model.draft.voice.model.isDoubao ? model.draft.voice.doubao.nativePolish : model.draft.voice.nativePolish},set:{value in
                 if model.draft.voice.model.isDoubao { model.draft.voice.doubao.nativePolish=value }
@@ -427,7 +436,7 @@ struct SettingsView: View {
               if model.showKey { TextField("豆包新密钥（空白保留原密钥）",text:$model.newDoubaoKey) }
               else { SecureField("豆包新密钥（空白保留原密钥）",text:$model.newDoubaoKey) }
               Text("新版填写火山引擎 API Key，旧版填写 Access Token。豆包凭据单独保存，不会使用或覆盖千问的 Key。").font(.caption).foregroundStyle(.secondary)
-            } else {
+            } else if !model.draft.voice.model.isLocal {
               Text("两个千问模型共用下面的 API Key、地域和工作空间。").font(.caption).foregroundStyle(.secondary)
               Picker("地域",selection:$model.draft.voice.region) {
                 Text("请选择账户地域").tag(Region?.none)
@@ -440,11 +449,19 @@ struct SettingsView: View {
               if model.showKey { TextField("新 Key（空白保留旧 Key）",text:$model.newKey) }
               else { SecureField("新 Key（空白保留旧 Key）",text:$model.newKey) }
             }
-            Text((try? model.draft.voice.endpoint().absoluteString) ?? "请填写所选服务的有效配置。").font(.caption).textSelection(.enabled)
-            HStack {
-              Toggle("显示新输入",isOn:$model.showKey)
-              Text(model.draft.voice.activeCredentialReference == nil ? "所选服务未保存密钥" : "所选服务密钥已保存至 Keychain，不回显")
-              Button("删除所选服务密钥…") { deleteConfirm = true }
+            if !model.draft.voice.model.isLocal {
+              Text((try? model.draft.voice.endpoint().absoluteString) ?? "请填写所选服务的有效配置。").font(.caption).textSelection(.enabled)
+              HStack {
+                Toggle("显示新输入",isOn:$model.showKey)
+                Text(model.draft.voice.activeCredentialReference == nil ? "所选服务未保存密钥" : "所选服务密钥已保存至 Keychain，不回显")
+                Button("删除所选服务密钥…") { deleteConfirm = true }
+              }
+              Button("重新校验 API Key 与连接") { model.testConnection() }.disabled(model.checkingConnection)
+              HStack {
+                if model.checkingConnection { ProgressView().controlSize(.small) }
+                Text(model.connectionStatus).font(.caption).accessibilityIdentifier("voiceConnectionStatus")
+              }
+              Text("填写完整后自动校验，不采音、不发送识别任务。实际语音输入需按住热键。").font(.caption).foregroundStyle(.secondary)
             }
             HStack {
               Text("麦克风")
@@ -454,15 +471,7 @@ struct SettingsView: View {
             }
             Text(model.productionMicrophoneStatus).font(.caption).foregroundStyle(.secondary)
               .accessibilityIdentifier("productionMicrophoneStatus")
-            HStack {
-              Button("重新校验 API Key 与连接") { model.testConnection() }.disabled(model.checkingConnection)
-              Button("刷新设备") { model.refreshDevices() }
-            }
-            HStack {
-              if model.checkingConnection { ProgressView().controlSize(.small) }
-              Text(model.connectionStatus).font(.caption).accessibilityIdentifier("voiceConnectionStatus")
-            }
-            Text("填写完整后自动校验，不采音、不发送识别任务。实际语音输入需按住热键。").font(.caption).foregroundStyle(.secondary)
+            Button("刷新设备") { model.refreshDevices() }
             Section("麦克风权限") {
               Label(model.microphoneStatus,systemImage:model.microphoneAuthorization == .authorized ? "checkmark.circle.fill" : "mic.badge.plus")
                 .foregroundStyle(model.microphoneAuthorization == .authorized ? Color.green : Color.secondary)
@@ -486,8 +495,10 @@ struct SettingsView: View {
               }
               Text(model.inputMethodConnected ? "输入法已连接" : "输入法尚未连接；请从增强输入法菜单打开设置。").font(.caption)
             Stepper("录音上限：\(model.draft.voice.maximumSeconds) 秒",value:$model.draft.voice.maximumSeconds,in:10...300)
-            Stepper("连接超时：\(model.draft.voice.connectSeconds) 秒",value:$model.draft.voice.connectSeconds,in:1...60)
-            Stepper("任务启动超时：\(model.draft.voice.taskStartSeconds) 秒",value:$model.draft.voice.taskStartSeconds,in:1...60)
+            if !model.draft.voice.model.isLocal {
+              Stepper("连接超时：\(model.draft.voice.connectSeconds) 秒",value:$model.draft.voice.connectSeconds,in:1...60)
+            }
+            Stepper("\(model.draft.voice.model.isLocal ? "本地识别准备超时" : "任务启动超时")：\(model.draft.voice.taskStartSeconds) 秒",value:$model.draft.voice.taskStartSeconds,in:1...60)
             Stepper("松键后最终结果超时：\(model.draft.voice.finalizeSeconds) 秒",value:$model.draft.voice.finalizeSeconds,in:1...60)
             Toggle("显示生产语音实时预览浮窗",isOn:$model.draft.voice.showPreview)
             HStack {
@@ -504,10 +515,10 @@ struct SettingsView: View {
             Text("松开热键后，完整文字会自动输入当前目标，浮窗随即关闭。此选项仅控制实时预览；目标改变或识别失败时仍显示可恢复的草稿。").font(.caption)
             Section("语音输入测试") {
               Text("点击下面的文本框，按住 \(model.draft.voice.binding?.label ?? "已配置的语音热键") 说话，松开后整段输入。实时识别同时显示在正常语音浮窗中；可在框内打字、选中文字或调整光标。").font(.caption)
-              Text("测试会真实采音并向当前选择的语音服务上传音频，可能计费。使用当前表单配置；语音总开关可保持关闭。测试内容仅在此窗口内存中，关闭应用后丢弃。").font(.caption).foregroundStyle(.secondary)
+              Text(model.draft.voice.model.isLocal ? "测试音频在这台 Mac 上识别。测试使用当前表单，语音总开关可保持关闭。" : "测试会真实采音并向当前选择的语音服务上传音频，可能计费。使用当前表单配置；语音总开关可保持关闭。测试内容仅在此窗口内存中，关闭应用后丢弃。").font(.caption).foregroundStyle(.secondary)
               VoiceTestEditor(model:model).frame(height:140)
               Text(model.voiceTestHint).font(.caption).accessibilityIdentifier("voiceTestHint")
-              Text("先设置所选服务的密钥、服务信息和语音热键，并主动授权麦克风。未就绪时不会开麦；Esc、切页、切窗或离开测试框会取消测试。").font(.caption)
+              Text(model.draft.voice.model.isLocal ? "先准备 Apple 本地语音、设置语音热键并授权麦克风。按 Esc 可取消测试。" : "先设置所选服务的密钥、服务信息和语音热键，并主动授权麦克风。未就绪时不会开麦；Esc、切页、切窗或离开测试框会取消测试。").font(.caption)
             }
             ProgressView(value:model.level)
             HStack {
@@ -516,7 +527,7 @@ struct SettingsView: View {
             }
             HStack {
               HoldButton(title:"按住测试麦克风（仅本地）") { model.testHold(cloud:false,action:$0) }
-              HoldButton(title:"按住云识别（仅预览）") { model.testHold(cloud:true,action:$0) }
+              HoldButton(title:model.draft.voice.model.isLocal ? "按住本地识别（仅预览）" : "按住云识别（仅预览）") { model.testHold(cloud:true,action:$0) }
             }
             Text("测试按钮也可用 Tab 聚焦后按住空格；松开停止，Esc 取消。只是设置页测试，不改变生产语音绑定；辅助技术的单次点击不是按住录音。").font(.caption)
             Text("下方按钮仅预览识别草稿；要体验正常输入，请聚焦上面的测试框并按住配置的语音热键。未保存修改不改变生产设置。")

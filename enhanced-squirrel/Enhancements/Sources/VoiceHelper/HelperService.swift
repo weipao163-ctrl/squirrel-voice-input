@@ -14,6 +14,9 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
   @Published private(set) var connectionStatus="填写地域、Workspace ID 和 API Key 后自动校验连接。"
   @Published private(set) var checkingConnection=false
   @Published var connectionError:String?
+  @Published private(set) var appleLocalReadinessMessage = "可检查本机中文识别资源。"
+  @Published private(set) var preparingAppleLocalSpeech = false
+  private var appleReadinessID = UUID()
   @Published private(set) var inputMethodConnected=false
   @Published private(set) var productionTargetStatus="尚无普通应用语音启动检查记录。"
   @Published private(set) var focusPermissionStatus="输入法焦点检测权限尚未确认。"
@@ -70,8 +73,14 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
   private var doubaoKeyReadLastAttempt:TimeInterval?
   private var doubaoKeyReadFailure:CredentialReadFailure?
   private var doubaoKeyReadTimedOut=false
-  private var draftKey:String? { draft.voice.model.isDoubao ? (newDoubaoKey.isEmpty ? cachedDoubaoKey : newDoubaoKey) : (newKey.isEmpty ? cachedKey : newKey) }
-  private var productionKey:String? { saved.voice.model.isDoubao ? cachedDoubaoKey : cachedKey }
+  private var draftKey:String? {
+    guard !draft.voice.model.isLocal else { return nil }
+    return draft.voice.model.isDoubao ? (newDoubaoKey.isEmpty ? cachedDoubaoKey : newDoubaoKey) : (newKey.isEmpty ? cachedKey : newKey)
+  }
+  private var productionKey:String? {
+    guard !saved.voice.model.isLocal else { return nil }
+    return saved.voice.model.isDoubao ? cachedDoubaoKey : cachedKey
+  }
   private var activeKeyReadPending:Bool { draft.voice.model.isDoubao ? doubaoKeyReadPending : keyReadPending }
   private let credentialLoader:(String)throws->String
   private let credentialReadTimeout:TimeInterval
@@ -126,7 +135,10 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
        credentialLoader:@escaping(String)throws->String = { try CredentialStore().get($0) },
        probeFactory:@escaping ConnectionProbeFactory = { try ConnectionProbe(settings:$0,key:$1,result:$2) },
        sessionFactory:@escaping VoiceSessionFactory = {
-         StreamingSession(identity:$0,settings:$1,test:$2,revision:$3,pressUptime:$4,update:$5)
+         if $1.model.isLocal {
+           return AppleVoiceSession(identity:$0,settings:$1,test:$2,revision:$3,pressUptime:$4,update:$5)
+         }
+         return StreamingSession(identity:$0,settings:$1,test:$2,revision:$3,pressUptime:$4,update:$5)
        }) {
     self.microphonePermission=microphonePermission
     self.keyState=keyState
@@ -176,11 +188,11 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
     keyReadTimer?.invalidate(); keyReadID=UUID(); let id=keyReadID
     keyReadReference=ref; keyReadLastAttempt=now; cachedKey=nil
     keyReadPending=true; keyReadTimedOut=false; keyReadFailure=nil
-    if !draft.voice.model.isDoubao { connectionStatus="正在读取已保存 Key；设置页可继续操作。" }
+    if !draft.voice.model.isLocal && !draft.voice.model.isDoubao { connectionStatus="正在读取已保存 Key；设置页可继续操作。" }
     keyReadTimer=Timer.scheduledTimer(withTimeInterval:credentialReadTimeout,repeats:false) { [weak self] _ in
       guard let self, self.keyReadID == id, self.keyReadPending else { return }
       self.keyReadTimer=nil; self.keyReadTimedOut=true
-      guard !self.draft.voice.model.isDoubao, self.newKey.isEmpty, self.cachedKey == nil else { return }
+      guard !self.draft.voice.model.isLocal, !self.draft.voice.model.isDoubao, self.newKey.isEmpty, self.cachedKey == nil else { return }
       self.connectionStatus=self.credentialReadMessage(doubao:false)
       self.connectionError=self.connectionStatus
     }
@@ -194,13 +206,13 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
         switch result {
         case .success(let key):
           self.cachedKey=key; self.keyReadFailure=nil
-          if !self.draft.voice.model.isDoubao, self.newKey.isEmpty {
+          if !self.draft.voice.model.isLocal, !self.draft.voice.model.isDoubao, self.newKey.isEmpty {
             self.connectionError=nil; self.connectionStatus="已读取保存的 Key；下一次完整按压可使用。"
           }
-          if self.connectionEdits != nil && !self.draft.voice.model.isDoubao { self.checkConnectionAutomatically() }
+          if self.connectionEdits != nil && !self.draft.voice.model.isLocal && !self.draft.voice.model.isDoubao { self.checkConnectionAutomatically() }
         case .failure(let error):
           self.keyReadFailure=CredentialReadFailure.sanitized(error)
-          guard !self.draft.voice.model.isDoubao, self.newKey.isEmpty else { return }
+          guard !self.draft.voice.model.isLocal, !self.draft.voice.model.isDoubao, self.newKey.isEmpty else { return }
           self.connectionStatus=self.credentialReadMessage(doubao:false)
           self.status=self.connectionStatus; self.connectionError=self.connectionStatus
         }
@@ -267,7 +279,9 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
   // Retry only credential loading. Never retain/replay a voice request or open
   // the microphone; a later success admits only a new complete key gesture.
   func retrySavedCredentialIfNeeded(forProduction:Bool = false) {
-    let doubao=forProduction ? saved.voice.model.isDoubao : draft.voice.model.isDoubao
+    let model = forProduction ? saved.voice.model : draft.voice.model
+    guard !model.isLocal else { return }
+    let doubao = model.isDoubao
     if !forProduction && !(doubao ? newDoubaoKey : newKey).isEmpty { return }
     guard (doubao ? cachedDoubaoKey : cachedKey) == nil else { return }
     if doubao { refreshDoubaoKey() } else { refreshKey() }
@@ -297,6 +311,18 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
     do { try draft.validate(); status = "本地配置校验通过；没有采音、没有联网，不代表云识别通过。" }
     catch { status = error.localizedDescription }
   }
+  func checkAppleLocalReadiness(prepare: Bool = false) {
+    guard draft.voice.model.isLocal, !preparingAppleLocalSpeech else { return }
+    let id = UUID()
+    appleReadinessID = id
+    preparingAppleLocalSpeech = prepare
+    if prepare { appleLocalReadinessMessage = "正在准备本机中文识别资源…" }
+    AppleSpeechRecognizer.checkReadiness(prepare: prepare) { [weak self] _, message in
+      guard let self, self.appleReadinessID == id else { return }
+      self.preparingAppleLocalSpeech = false
+      self.appleLocalReadinessMessage = message
+    }
+  }
   func testConnection() {
     checkConnection(force:true)
   }
@@ -310,6 +336,14 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
   private func checkConnection(force:Bool) {
     guard active == nil, testAudio == nil else { return }
     let settings=draft.voice
+    if settings.model.isLocal {
+      cancelConnectionCheck()
+      lastProbedFingerprint = nil
+      connectionError = nil
+      connectionStatus = "Apple 语音识别在本机处理。"
+      if force { checkAppleLocalReadiness() }
+      return
+    }
     let candidateKey=draftKey
     guard (settings.model.isDoubao || (settings.region != nil && !settings.workspace.isEmpty)),
           let key=candidateKey, !key.isEmpty else {
@@ -428,7 +462,7 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
         keyReadTimer?.invalidate(); keyReadTimer=nil; keyReadPending=false
         keyReadID=UUID(); cachedKey=enteredKey
       }
-      else if cachedKey == nil && !saved.voice.model.isDoubao { refreshKey() }
+      else if cachedKey == nil && !saved.voice.model.isLocal && !saved.voice.model.isDoubao { refreshKey() }
       if newDoubaoReference != nil {
         doubaoKeyReadTimer?.invalidate(); doubaoKeyReadTimer=nil; doubaoKeyReadPending=false
         doubaoKeyReadID=UUID(); cachedDoubaoKey=enteredDoubaoKey
@@ -451,6 +485,7 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
     }
   }
   func deleteKey() {
+    guard !draft.voice.model.isLocal else { return }
     var next = saved; let doubao=draft.voice.model.isDoubao
     let ref=doubao ? next.voice.doubao.credentialReference : next.voice.credentialReference
     if doubao {
@@ -462,7 +497,7 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
       keyReadTimer?.invalidate(); keyReadTimer=nil; keyReadPending=false
       keyReadID=UUID(); cachedKey=nil; newKey=""
     }
-    if next.voice.model.isDoubao == doubao { next.voice.enabled=false }
+    if !next.voice.model.isLocal && next.voice.model.isDoubao == doubao { next.voice.enabled=false }
     do {
       stopAll(cancel: true)
       next = try store.save(next); saved = next; draft = next
@@ -579,7 +614,9 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
       let contextAvailable=self.active == nil && self.testAudio == nil && self.saved.voice.enabled &&
         value.revision == self.saved.revision && !self.settingsOwnFocus &&
         !self.recordingKeys && !self.testingKeys && !self.waitingKeyRelease
-      let available=contextAvailable && self.productionKey != nil
+      let key = self.productionKey
+      let missingKey = !self.saved.voice.model.isLocal && key == nil
+      let available = contextAvailable && !missingKey
       let decision=self.productionAdmission.admit(value.identity,pressUptime:value.pressUptime,
         receivedAt:ProcessInfo.processInfo.systemUptime,canStart:available)
       switch decision {
@@ -589,7 +626,7 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
         // Only a valid new gesture missing its key may request a retry.
         // Cancelled, stale, busy or settings-owned gestures never cause a new
         // Keychain interaction, and this rejected gesture is never replayed.
-        if decision == .unavailable && contextAvailable && self.productionKey == nil {
+        if decision == .unavailable && contextAvailable && missingKey {
           self.retrySavedCredentialIfNeeded(forProduction:true)
         }
         let message:String
@@ -602,7 +639,7 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
             message="当前焦点在增强设置。请在设置页测试框测试，或切回目标文本框使用热键。"
           } else if !self.saved.voice.enabled { message="语音输入尚未启用。请在语音输入设置中开启并保存。" }
           else if value.revision != self.saved.revision { message="设置正在同步，请完整松开热键，稍后再次按住。" }
-          else if self.productionKey == nil && contextAvailable { message=self.credentialReadMessage(doubao:self.saved.voice.model.isDoubao) }
+          else if missingKey && contextAvailable { message=self.credentialReadMessage(doubao:self.saved.voice.model.isDoubao) }
           else { message="上一段语音或本地测试仍在结束，请稍后再次按住热键。" }
         }
         let update=VoiceUpdate(identity:value.identity,
@@ -611,12 +648,11 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
         self.productionTargetStatus=message
         if let data=try? Wire.encode(update) { self.callbacks?.voiceUpdate(data) }; return
       }
-      guard let key=self.productionKey else { return } // Main queue: same frozen readiness decision.
       self.productionTargetStatus="输入法已确认原文本框，助手已接受本次普通应用语音请求。"
       self.start(identity:value.identity,settings:self.saved.voice,key:key,test:false,pressUptime:value.pressUptime)
     }
   }
-  private func start(identity:VoiceIdentity,settings:VoiceSettings,key:String,test:Bool,pressUptime:TimeInterval? = nil,intoTestEditor:Bool = false) {
+  private func start(identity:VoiceIdentity,settings:VoiceSettings,key:String?,test:Bool,pressUptime:TimeInterval? = nil,intoTestEditor:Bool = false) {
     cancelConnectionCheck()
     activeID = identity; discardPreviewSession = nil; testSession = test
     if test { beginTestPresentation(identity:identity,intoTestEditor:intoTestEditor,settings:settings) }
@@ -748,9 +784,11 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
           !recordingKeys, !testingKeys, !waitingKeyRelease else { return "请先结束上一段录音、收尾或其他测试，再完整松开热键重试。" }
     do {
       var settings=draft.voice
-      guard let key=draftKey, !key.isEmpty else { return "请先填写 API Key；没有开始采音。" }
-      try VoiceCredential.validate(key)
-      settings.activeCredentialReference=settings.activeCredentialReference ?? "draft-memory-only"
+      if !settings.model.isLocal {
+        guard let key=draftKey, !key.isEmpty else { return "请先填写 API Key；没有开始采音。" }
+        try VoiceCredential.validate(key)
+        settings.activeCredentialReference=settings.activeCredentialReference ?? "draft-memory-only"
+      }
       try settings.validate(requireReady:true)
       return nil
     } catch { return "\(error.localizedDescription) 没有开始采音。" }
@@ -795,14 +833,17 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
         var settings = draft.voice
         // Draft snapshot never changes saved production state; new Key is memory-only.
         let key = draftKey
-        guard let key, !key.isEmpty else { throw SettingsError.invalid("尚未提供测试 Key。") }
-        settings.activeCredentialReference = settings.activeCredentialReference ?? "draft-memory-only"
+        if !settings.model.isLocal {
+          guard let key, !key.isEmpty else { throw SettingsError.invalid("尚未提供测试 Key。") }
+          settings.activeCredentialReference = settings.activeCredentialReference ?? "draft-memory-only"
+        }
         if settings.binding == nil { settings.binding = TriggerBinding(codes: [61]) }
         try settings.validate(requireReady: true)
         if intoTestEditor { settings.showPreview=true }
         start(identity: VoiceIdentity(generation: UInt64.random(in: 1...UInt64.max)), settings: settings, key: key,
               test:true,intoTestEditor:intoTestEditor)
-        status = "显式按住云测试：使用当前表单快照\(hasUnsavedChanges ? "（尚未保存）" : "（已保存）")；上传音频并可能计费，结果仅供本窗口测试。" + (replacedTestDraft ? "上一条测试草稿将被替换，不保存历史。" : "")
+        if settings.model.isLocal { status = "使用 Apple 本地听写，识别结果仅供本窗口测试。" }
+        else { status = "显式按住云测试：使用当前表单快照\(hasUnsavedChanges ? "（尚未保存）" : "（已保存）")；上传音频并可能计费，结果仅供本窗口测试。" + (replacedTestDraft ? "上一条测试草稿将被替换，不保存历史。" : "") }
       } else {
         let audio = AudioCapture(); testAudio = audio
         localPCMSamples=0

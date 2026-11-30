@@ -85,8 +85,10 @@ public struct TranscriptAccumulator {
 }
 
 public enum QwenProtocol {
-  public static func run(task: UUID, settings: VoiceSettings = VoiceSettings()) throws -> Data {
-    guard !settings.model.isDoubao else { throw SettingsError.invalid("豆包模型应使用豆包二进制协议。") }
+  public static func run(task: UUID, settings: VoiceSettings = VoiceSettings(model: .streaming)) throws -> Data {
+    guard settings.model == .streaming || settings.model == .message else {
+      throw SettingsError.invalid("千问协议仅适用于千问云模型。")
+    }
     var parameters: [String: Any] = ["format": "pcm", "sample_rate": 16000]
     if settings.model == .message {
       // Message defaults to final-only results. Request partials for the same

@@ -61,7 +61,7 @@ final class CoreTests:XCTestCase {
     XCTAssertFalse(late.pending)
   }
   func testMouseHoldCanBeEnabledWithoutReplacingKeyboardBinding() throws {
-    var settings=VoiceSettings(); settings.enabled=true
+    var settings=VoiceSettings(model: .streaming); settings.enabled=true
     settings.region = .beijing; settings.workspace="workspace"; settings.credentialReference="saved-reference"
     XCTAssertThrowsError(try settings.validate())
     settings.mouseHoldEnabled=true
@@ -366,7 +366,7 @@ final class CoreTests:XCTestCase {
     XCTAssertTrue(reducer.state.taskStarted); XCTAssertEqual(reducer.state.phase,.finalizing)
     XCTAssertFalse(reducer.state.capturePermitted); XCTAssertFalse(reducer.state.physicalHeld)
     reducer.cancel(); reducer.configurationSent(); XCTAssertEqual(reducer.state.phase,.cancelled)
-    var qwen=VoiceEventReducer(identity:VoiceIdentity(generation:1),settings:VoiceSettings())
+    var qwen=VoiceEventReducer(identity:VoiceIdentity(generation:1),settings:VoiceSettings(model: .streaming))
     qwen.configurationSent(); XCTAssertFalse(qwen.state.taskStarted)
   }
   func testDoubaoInvalidTargetAndMalformedWireCanNeverInsertLateFinal() throws {
@@ -462,7 +462,7 @@ final class CoreTests:XCTestCase {
     XCTAssertFalse(Settings().voice.enabled); XCTAssertNil(Settings().voice.binding)
   }
   func testVoiceRegionRequiresExplicitChoiceAndDNSWorkspace() throws {
-    var settings=VoiceSettings(); settings.workspace="ws-test"
+    var settings=VoiceSettings(model: .streaming); settings.workspace="ws-test"
     XCTAssertNil(settings.region); XCTAssertThrowsError(try settings.endpoint())
     settings.region = .beijing; XCTAssertNoThrow(try settings.endpoint())
     for id in ["trailing-","-leading","dot.invalid",String(repeating:"a",count:64)] {
@@ -709,7 +709,7 @@ final class CoreTests:XCTestCase {
   }
   func testVoiceStopRelayLateTargetChangeKeepsFirstDeadlineAndDraft() throws {
     let id=VoiceIdentity(generation:12); var relay=VoiceStopRelay(); relay.begin(id)
-    var reducer=VoiceEventReducer(identity:id,settings:VoiceSettings())
+    var reducer=VoiceEventReducer(identity:id,settings:VoiceSettings(model: .streaming))
     _ = try reducer.receive(packet("task-started",task:id.task))
     _ = try reducer.receive(packet("result-generated",task:id.task,payload:result(id:1,text:"retained draft",final:true)))
     let physical=try XCTUnwrap(relay.release(id,at:100)); reducer.stop(at:physical.uptime,cause:physical.cause ?? .unspecified)
@@ -991,7 +991,7 @@ final class CoreTests:XCTestCase {
     XCTAssertNil(decoded.cause); XCTAssertNoThrow(try decoded.validate(receivedAt:103))
   }
   func testTargetInvalidatedStopRetainsDraftAndPreventsAutomaticInsertion() throws {
-    let id=VoiceIdentity(generation:12); var reducer=VoiceEventReducer(identity:id,settings:VoiceSettings())
+    let id=VoiceIdentity(generation:12); var reducer=VoiceEventReducer(identity:id,settings:VoiceSettings(model: .streaming))
     _ = try reducer.receive(packet("task-started",task:id.task))
     _ = try reducer.receive(packet("result-generated",task:id.task,payload:result(id:1,text:"review draft",final:true)))
     reducer.stop(at:5,cause:.targetInvalidated)
@@ -1090,7 +1090,7 @@ final class CoreTests:XCTestCase {
   }
   func testPCMConversionFailureCannotFinishOrCommitLateFinal() throws {
     let id=VoiceIdentity(generation:12)
-    var reducer=VoiceEventReducer(identity:id,settings:VoiceSettings())
+    var reducer=VoiceEventReducer(identity:id,settings:VoiceSettings(model: .streaming))
     _ = try reducer.receive(packet("task-started",task:id.task))
     _ = try reducer.receive(packet("result-generated",task:id.task,payload:result(id:1,text:"retained draft",final:true)))
     reducer.release(at:4)
@@ -1344,7 +1344,7 @@ final class CoreTests:XCTestCase {
     profile.keys = "aaa"; XCTAssertThrowsError(try profile.validate())
   }
   func testExactEndpointAndNoHostInjection() throws {
-    var value = VoiceSettings(); value.workspace = "ws-test"; value.region = .beijing
+    var value = VoiceSettings(model: .streaming); value.workspace = "ws-test"; value.region = .beijing
     XCTAssertEqual(try value.endpoint().absoluteString,"wss://ws-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference")
     for bad in ["https://evil.example", "ws.test", "foo/bar", "foo@evil", ""] { value.workspace = bad; XCTAssertThrowsError(try value.endpoint()) }
   }
@@ -1381,7 +1381,7 @@ final class CoreTests:XCTestCase {
     }
   }
   func testConnectionOnboardingDoesNotRequireRecordingBinding() throws {
-    var value = VoiceSettings(); value.workspace = "ws-test"; value.region = .beijing; value.enabled = true
+    var value = VoiceSettings(model: .streaming); value.workspace = "ws-test"; value.region = .beijing; value.enabled = true
     XCTAssertNil(value.binding); XCTAssertNil(value.credentialReference)
     XCTAssertEqual(try value.validatedConnectionEndpoint().absoluteString,"wss://ws-test.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference")
     for seconds in [0,61] { value.connectSeconds = seconds; XCTAssertThrowsError(try value.validatedConnectionEndpoint()) }
@@ -1421,10 +1421,48 @@ final class CoreTests:XCTestCase {
     let data=Data(#"{"enabled":true,"binding":{"codes":[58]},"region":"cn-beijing","workspace":"ws-fixture","credentialReference":"existing-key-reference","deviceUID":"saved-usb","maximumSeconds":60,"previewTransparency":0.45,"previewAtCaret":true}"#.utf8)
     let value=try JSONDecoder().decode(VoiceSettings.self,from:data)
     try value.validate()
-    XCTAssertEqual(value.model,.streaming); XCTAssertFalse(value.nativePolish)
+    XCTAssertEqual(value.model,.appleLocal); XCTAssertFalse(value.nativePolish)
     XCTAssertEqual(value.binding?.codes,[58]); XCTAssertEqual(value.deviceUID,"saved-usb")
     XCTAssertEqual(value.credentialReference,"existing-key-reference"); XCTAssertEqual(value.maximumSeconds,60)
     XCTAssertEqual(value.previewTransparency,0.45); XCTAssertTrue(value.previewAtCaret)
+  }
+  func testAppleLocalDefaultValidatesWithoutCloudSettings() throws {
+    var settings = Settings()
+    XCTAssertEqual(settings.voice.model,.appleLocal)
+    XCTAssertFalse(settings.voice.model.supportsNativePolish)
+    settings.voice.enabled = true
+    XCTAssertThrowsError(try settings.validate())
+    settings.voice.binding = TriggerBinding(codes:[58])
+    try settings.validate()
+    XCTAssertThrowsError(try settings.voice.endpoint())
+    XCTAssertThrowsError(try settings.voice.connectionHeaders(key:"example",task:UUID()))
+    XCTAssertThrowsError(try QwenProtocol.run(task:UUID(),settings:settings.voice))
+    XCTAssertThrowsError(try DoubaoProtocol.run(task:UUID(),settings:settings.voice))
+    let identity = VoiceIdentity(generation:1)
+    var reducer = VoiceEventReducer(identity:identity,settings:settings.voice)
+    XCTAssertThrowsError(try reducer.receive(packet("task-started",task:identity.task)))
+    XCTAssertFalse(reducer.state.taskStarted)
+    settings.voice.model = .streaming
+    XCTAssertThrowsError(try settings.validate())
+  }
+  func testSwitchingToApplePreservesBothCloudCredentialReferences() throws {
+    for cloudModel: VoiceModel in [.streaming, .message, .doubao] {
+      var voice = VoiceSettings(model:cloudModel)
+      voice.credentialReference = "qwen-ref"
+      voice.doubao.credentialReference = "doubao-ref"
+      let stored = try JSONEncoder().encode(voice)
+      var loaded = try JSONDecoder().decode(VoiceSettings.self,from:stored)
+      XCTAssertEqual(loaded.model,cloudModel)
+      let original = loaded.activeCredentialReference
+      loaded.model = .appleLocal
+      XCTAssertNil(loaded.activeCredentialReference)
+      loaded.activeCredentialReference = nil
+      try loaded.validate()
+      XCTAssertEqual(loaded.credentialReference,"qwen-ref")
+      XCTAssertEqual(loaded.doubao.credentialReference,"doubao-ref")
+      loaded.model = cloudModel
+      XCTAssertEqual(loaded.activeCredentialReference,original)
+    }
   }
   func testFirstSchemaConfigurationAppliesDuringFirstTypedComposition() {
     var boundary=LetterSettingsBoundary(), profile=LetterProfile(); profile.enabled=true
@@ -1441,7 +1479,8 @@ final class CoreTests:XCTestCase {
     let directory=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at:directory) }
     let store=SettingsStore(url:directory.appendingPathComponent("settings.json"))
-    var settings=Settings(); settings.voice.region = .beijing; settings.voice.workspace="ws-fixture"
+    var settings=Settings(); settings.voice.model = .streaming
+    settings.voice.region = .beijing; settings.voice.workspace="ws-fixture"
     settings.voice.credentialReference="same-key-reference"; settings.voice.deviceUID="same-usb"
     let original=try store.save(settings); let endpoint=try original.voice.endpoint()
     settings=original; settings.voice.model = .message; settings.voice.nativePolish=true
@@ -1478,7 +1517,7 @@ final class CoreTests:XCTestCase {
     }
   }
   func testStreamingModelNeverSendsMessageOnlyOptions() throws {
-    var settings=VoiceSettings(); settings.nativePolish=true
+    var settings=VoiceSettings(model: .streaming); settings.nativePolish=true
     let run=try JSONSerialization.jsonObject(with:QwenProtocol.run(task:UUID(),settings:settings)) as! [String:Any]
     let payload=run["payload"] as! [String:Any], parameters=payload["parameters"] as! [String:Any]
     XCTAssertEqual(payload["model"] as? String,VoiceModel.streaming.rawValue)
@@ -1654,7 +1693,7 @@ final class CoreTests:XCTestCase {
     try JSONSerialization.data(withJSONObject:["header":["event":event,"task_id":task.uuidString],"payload":payload])
   }
   func testActualEventReducerHoldsAllFinalsUntilWholeTaskEnds() throws {
-    let id = VoiceIdentity(generation:1); var reducer = VoiceEventReducer(identity:id,settings:VoiceSettings())
+    let id = VoiceIdentity(generation:1); var reducer = VoiceEventReducer(identity:id,settings:VoiceSettings(model: .streaming))
     XCTAssertEqual(try reducer.receive(packet("task-started",task:id.task)),.received)
     for payload in [result(id:1,text:"你",final:false),result(id:1,text:"你好 ",final:true),result(id:2,text:"世界",final:true)] {
       XCTAssertEqual(try reducer.receive(packet("result-generated",task:id.task,payload:payload)),.received)
@@ -1671,7 +1710,7 @@ final class CoreTests:XCTestCase {
     XCTAssertTrue(reducer.attemptCommit(validated:true)); XCTAssertFalse(reducer.attemptCommit(validated:true))
   }
   func testActualEventReducerReleaseBeforeStartCannotRearmCapture() throws {
-    let id = VoiceIdentity(generation:2); var reducer = VoiceEventReducer(identity:id,settings:VoiceSettings())
+    let id = VoiceIdentity(generation:2); var reducer = VoiceEventReducer(identity:id,settings:VoiceSettings(model: .streaming))
     reducer.release(at:3)
     let started = try packet("task-started",task:id.task)
     for _ in 0..<3 { XCTAssertEqual(try reducer.receive(started),.received) }
@@ -1688,7 +1727,7 @@ final class CoreTests:XCTestCase {
                       try packet("task-finished",task:id.task),try packet("task-started",task:UUID()),
                       try packet("unknown-event",task:id.task),Data("{not-json}".utf8)]
     for bad in badPackets {
-      var reducer = VoiceEventReducer(identity:id,settings:VoiceSettings())
+      var reducer = VoiceEventReducer(identity:id,settings:VoiceSettings(model: .streaming))
       XCTAssertThrowsError(try reducer.receive(bad)); XCTAssertEqual(reducer.state.phase,.failed)
       XCTAssertFalse(reducer.state.capturePermitted); XCTAssertFalse(reducer.attemptCommit(validated:true))
       XCTAssertEqual(try reducer.receive(packet("task-started",task:id.task)),.ignoredTerminal)
@@ -1697,7 +1736,7 @@ final class CoreTests:XCTestCase {
   func testActualEventReducerIncompleteControlOrEarlyEndBecomeReview() throws {
     let id = VoiceIdentity(generation:4)
     for (text,final) in [("partial",false),("",true),("   ",true),("send\n",true)] {
-      var reducer = VoiceEventReducer(identity:id,settings:VoiceSettings())
+      var reducer = VoiceEventReducer(identity:id,settings:VoiceSettings(model: .streaming))
       _ = try reducer.receive(packet("task-started",task:id.task))
       _ = try reducer.receive(packet("result-generated",task:id.task,payload:result(id:1,text:text,final:final)))
       reducer.release(at:6); XCTAssertTrue(reducer.sendFinish(queueEmpty:true))
@@ -1705,7 +1744,7 @@ final class CoreTests:XCTestCase {
       XCTAssertEqual(reducer.state.phase,.review); XCTAssertEqual(reducer.transcript.preview,text)
       XCTAssertFalse(reducer.attemptCommit(validated:true))
     }
-    var early = VoiceEventReducer(identity:id,settings:VoiceSettings())
+    var early = VoiceEventReducer(identity:id,settings:VoiceSettings(model: .streaming))
     _ = try early.receive(packet("task-started",task:id.task))
     _ = try early.receive(packet("result-generated",task:id.task,payload:result(id:1,text:"final before release",final:true)))
     _ = try early.receive(packet("task-finished",task:id.task))
@@ -1714,7 +1753,7 @@ final class CoreTests:XCTestCase {
   func testActualEventReducerFailureCancellationAndTargetChangeNeverCommitLate() throws {
     let id = VoiceIdentity(generation:5)
     for cause in 0..<3 {
-      var reducer = VoiceEventReducer(identity:id,settings:VoiceSettings())
+      var reducer = VoiceEventReducer(identity:id,settings:VoiceSettings(model: .streaming))
       _ = try reducer.receive(packet("task-started",task:id.task))
       _ = try reducer.receive(packet("result-generated",task:id.task,payload:result(id:1,text:"draft",final:false)))
       if cause == 0 {
@@ -1734,7 +1773,7 @@ final class CoreTests:XCTestCase {
     }
   }
   func testActualEventReducerHeartbeatDuplicatesAndContradictoryFinal() throws {
-    let id = VoiceIdentity(generation:6); var reducer = VoiceEventReducer(identity:id,settings:VoiceSettings())
+    let id = VoiceIdentity(generation:6); var reducer = VoiceEventReducer(identity:id,settings:VoiceSettings(model: .streaming))
     _ = try reducer.receive(packet("task-started",task:id.task))
     _ = try reducer.receive(packet("result-generated",task:id.task,payload:result(id:0,text:"ignore",final:false,heartbeat:true)))
     let final = try packet("result-generated",task:id.task,payload:result(id:1,text:"first",final:true))

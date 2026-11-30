@@ -85,12 +85,20 @@ public struct TriggerBinding: Codable, Equatable {
 }
 
 public enum VoiceModel: String, Codable, CaseIterable {
+  case appleLocal = "apple-local"
   case streaming = "qwen-audio-3.1-asr-flash-streaming"
   case message = "qwen-audio-3.1-asr-flash-message"
   case doubao = "doubao-streaming-asr"
-  public var supportsNativePolish: Bool { self != .streaming }
+  public var supportsNativePolish: Bool { self == .message || self == .doubao }
+  public var isLocal: Bool { self == .appleLocal }
   public var isDoubao: Bool { self == .doubao }
-  public var title: String { isDoubao ? "豆包大模型流式语音识别" : rawValue }
+  public var title: String {
+    switch self {
+    case .appleLocal: return "Apple 本地语音识别（普通话）"
+    case .doubao: return "豆包大模型流式语音识别"
+    case .streaming, .message: return rawValue
+    }
+  }
 }
 
 public enum DoubaoAuthentication: String, Codable, CaseIterable { case apiKey, appAccessToken }
@@ -134,12 +142,24 @@ public struct DoubaoSettings: Codable, Equatable {
 }
 
 public struct VoiceSettings: Codable, Equatable {
-  public var model: VoiceModel = .streaming
+  public var model: VoiceModel = .appleLocal
   public var nativePolish = false
   public var doubao = DoubaoSettings()
   public var activeCredentialReference: String? {
-    get { model.isDoubao ? doubao.credentialReference : credentialReference }
-    set { if model.isDoubao { doubao.credentialReference=newValue } else { credentialReference=newValue } }
+    get {
+      switch model {
+      case .appleLocal: return nil
+      case .doubao: return doubao.credentialReference
+      case .streaming, .message: return credentialReference
+      }
+    }
+    set {
+      switch model {
+      case .appleLocal: break
+      case .doubao: doubao.credentialReference = newValue
+      case .streaming, .message: credentialReference = newValue
+      }
+    }
   }
   public var enabled = false
   public var binding: TriggerBinding?
@@ -158,6 +178,7 @@ public struct VoiceSettings: Codable, Equatable {
   public var previewTransparency = 0.1
   public var previewAtCaret = true
   public init() {}
+  public init(model: VoiceModel) { self.model = model }
   private enum CodingKeys:String,CodingKey {
     case model, nativePolish, doubao, enabled, binding, mouseHoldEnabled, mouseHoldSeconds, region, workspace, credentialReference, deviceUID
     case maximumSeconds, connectSeconds, taskStartSeconds, finalizeSeconds, queueSeconds, showPreview
@@ -165,8 +186,7 @@ public struct VoiceSettings: Codable, Equatable {
   }
   public init(from decoder:Decoder) throws {
     let values = try decoder.container(keyedBy:CodingKeys.self)
-    // Existing settings keep Streaming without enabling a wording change.
-    model = try values.decodeIfPresent(VoiceModel.self,forKey:.model) ?? .streaming
+    model = try values.decodeIfPresent(VoiceModel.self,forKey:.model) ?? .appleLocal
     nativePolish = try values.decodeIfPresent(Bool.self,forKey:.nativePolish) ?? false
     doubao = try values.decodeIfPresent(DoubaoSettings.self,forKey:.doubao) ?? DoubaoSettings()
     enabled = try values.decodeIfPresent(Bool.self,forKey:.enabled) ?? false
@@ -188,6 +208,7 @@ public struct VoiceSettings: Codable, Equatable {
     previewAtCaret = try values.decodeIfPresent(Bool.self,forKey:.previewAtCaret) ?? false
   }
   public func endpoint() throws -> URL {
+    guard !model.isLocal else { throw SettingsError.invalid("Apple 本地语音在设备上处理。") }
     if model.isDoubao {
       try doubao.validate()
       return URL(string:"wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async")!
@@ -209,8 +230,13 @@ public struct VoiceSettings: Codable, Equatable {
           (1...60).contains(taskStartSeconds), (1...60).contains(finalizeSeconds),
           (1...10).contains(queueSeconds) else { throw SettingsError.invalid("时限或音频队列超出允许范围。") }
     if let binding { try binding.validate() }
-    if enabled || requireReady {
-      guard binding != nil || mouseHoldEnabled, activeCredentialReference != nil else { throw SettingsError.invalid("请先保存所选服务的密钥，并设置语音热键或开启左键长按。") }
+    let needsTrigger = enabled || requireReady
+    if needsTrigger && binding == nil && !mouseHoldEnabled {
+      throw SettingsError.invalid("请设置语音热键或开启左键长按。")
+    }
+    if model.isLocal { return }
+    if needsTrigger {
+      guard activeCredentialReference != nil else { throw SettingsError.invalid("请先保存所选云服务的密钥。") }
       _ = try endpoint()
     } else if model.isDoubao || !workspace.isEmpty { _ = try endpoint() }
   }

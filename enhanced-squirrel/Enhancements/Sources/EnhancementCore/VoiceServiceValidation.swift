@@ -14,6 +14,7 @@ public enum VoiceCredential {
 
 public extension VoiceSettings {
   func connectionHeaders(key:String,task:UUID) throws -> [String:String] {
+    guard !model.isLocal else { throw SettingsError.invalid("Apple 本地语音在设备上处理。") }
     try VoiceCredential.validate(key)
     if model.isDoubao {
       try doubao.validate()

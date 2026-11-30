@@ -18,9 +18,13 @@ private final class FakeAudio:VoiceAudioCapture {
   let starts=Counter(), stops=Counter()
   private let lock=NSLock()
   private var completion:((Result<Void,Error>)->Void)?
+  private var pcmHandler:((Data,Double)->Void)?
   func start(uid:String?,pcm:@escaping(Data,Double)->Void,failure:@escaping(String)->Void,
              completion:@escaping(Result<Void,Error>)->Void) {
-    lock.lock(); self.completion=completion; lock.unlock(); starts.add()
+    lock.lock(); self.completion=completion; pcmHandler=pcm; lock.unlock(); starts.add()
+  }
+  func feed(_ samples:Data) {
+    lock.lock(); let handler=pcmHandler; lock.unlock(); handler?(samples,0.4)
   }
   func finishStart(_ result:Result<Void,Error>) {
     lock.lock(); let callback=completion; lock.unlock(); callback?(result)
@@ -31,7 +35,50 @@ private final class FakeAudio:VoiceAudioCapture {
 }
 
 @main enum AudioLifecycleProbe {
+  // Replay fixed, synthetic Mandarin through production recognition and session
+  // finalization. Only the microphone is replaced. This opt-in case needs an
+  // installed zh-CN asset and deliberately does not request permissions.
+  static func testApplePCM(_ path:String) throws {
+    let pcm = try Data(contentsOf: URL(fileURLWithPath:path))
+    let audio = FakeAudio()
+    var settings = VoiceSettings()
+    settings.binding = TriggerBinding(codes:[58])
+    var updates:[VoiceUpdate] = []
+    let session = AppleVoiceSession(identity:VoiceIdentity(generation:12), settings:settings, test:false, audio:audio) {
+      value,_ in updates.append(value)
+    }
+    session.start(key:nil)
+    guard wait(4, { session.renewLease(); return audio.starts.value == 1 }) else {
+      throw SettingsError.invalid("Apple test microphone did not start: " + (updates.last?.message ?? "timeout"))
+    }
+    audio.finishStart(.success(()))
+    for offset in stride(from:0,to:pcm.count,by:3200) {
+      session.renewLease()
+      audio.feed(pcm.subdata(in:offset..<min(offset+3200,pcm.count)))
+      pump(0.1)
+    }
+    let sawPreview = updates.contains { $0.phase == .recording && !$0.text.isEmpty && !$0.complete }
+    let earlyCommit = updates.contains { $0.complete }
+    session.release(at:ProcessInfo.processInfo.systemUptime,cause:.keyReleased)
+    let finished = wait(8) {
+      session.renewLease()
+      return updates.contains { [.ready,.review,.failed,.cancelled].contains($0.phase) }
+    }
+    pump(0.12)
+    let final = updates.filter { $0.complete && $0.phase == .ready }
+    let containsSample = final.first.map { $0.text.contains("今天") && $0.text.contains("明天") } ?? false
+    let checks = ["live_preview":sawPreview,"no_commit_while_held":!earlyCommit,
+                  "final_after_release":finished && final.count == 1,"both_phrases_recognized":containsSample]
+    print(String(decoding:try JSONSerialization.data(withJSONObject:[
+      "checks":checks,"text":final.first?.text ?? "", "last_status":updates.last?.message ?? "",
+      "microphone_used":false, "status":checks.values.allSatisfy{$0} ? "PASS" : "FAIL"
+    ]),as:UTF8.self))
+    exit(checks.values.allSatisfy{$0} ? 0 : 1)
+  }
   static func main() throws {
+    if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--apple-pcm" {
+      try testApplePCM(CommandLine.arguments[2]); return
+    }
     if CommandLine.arguments.contains("--fatal-start") || CommandLine.arguments.contains("--fatal-stop") {
       let blocked=DispatchSemaphore(value:0)
       let start=CommandLine.arguments.contains("--fatal-start")
@@ -93,7 +140,7 @@ private final class FakeAudio:VoiceAudioCapture {
       gate.signal(); pump(0.05)
       check("late_teardown_does_not_release_owner_after_fatal",drains.value==0)
     }
-    var settings=VoiceSettings(); settings.region = .beijing; settings.workspace="fixture"
+    var settings=VoiceSettings(model:.streaming); settings.region = .beijing; settings.workspace="fixture"
     settings.credentialReference="fixture-only"; settings.binding=TriggerBinding(codes:[58])
     settings.connectSeconds=1
     do {

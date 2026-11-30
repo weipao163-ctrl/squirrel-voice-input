@@ -88,8 +88,8 @@ from pathlib import Path
 app,root=map(Path,sys.argv[1:])
 info=plistlib.loads((root/'resources/Info.plist').read_bytes())
 info.update(CFBundleIdentifier='org.rime.inputmethod.SquirrelEnhanced.Development',
-            CFBundleExecutable='SquirrelEnhancedDev',CFBundleVersion='0.1.50',
-            CFBundleShortVersionString='0.1.50',CFBundleSupportedPlatforms=['MacOSX'],
+            CFBundleExecutable='SquirrelEnhancedDev',CFBundleVersion='0.1.51',
+            CFBundleShortVersionString='0.1.51',CFBundleSupportedPlatforms=['MacOSX'],
             LSMinimumSystemVersion='13.0',SquirrelEnhancementTeamID='',SquirrelEnhancementCertificateSHA1=os.environ['local_certificate_sha1'])
 # Team ID is never fabricated; local trust is an exact certificate pin.
 icon=root/'build/runtime-icon.icns'
@@ -102,10 +102,11 @@ else:
 helper={'CFBundleIdentifier':'org.rime.SquirrelEnhanced.Development.VoiceHelper',
  'CFBundleExecutable':'SquirrelVoiceHelper','CFBundleName':'鼠须管增强设置开发版',
  'CFBundleDisplayName':'鼠须管增强设置开发版','LSUIElement':True,
- 'CFBundlePackageType':'APPL','CFBundleVersion':'0.1.50','CFBundleShortVersionString':'0.1.50',
+ 'CFBundlePackageType':'APPL','CFBundleVersion':'0.1.51','CFBundleShortVersionString':'0.1.51',
  'LSMinimumSystemVersion':'13.0','SquirrelEnhancementTeamID':'',
  'SquirrelEnhancementCertificateSHA1':os.environ['local_certificate_sha1'],
- 'NSMicrophoneUsageDescription':'仅在明确按住说话或主动测试时采集；云识别会向您选择并配置的语音服务发送音频。'}
+ 'NSMicrophoneUsageDescription':'按住说话或主动测试时采集麦克风音频。Apple 本地识别在这台 Mac 上处理；选择云服务时，音频发送至所选服务。',
+ 'NSSpeechRecognitionUsageDescription':'使用 macOS 的本地普通话语音识别，将您按住说话时的音频转成文字。'}
 (app/'Contents/Resources/SquirrelVoiceHelper.app/Contents/Info.plist').write_bytes(plistlib.dumps(helper))
 # Compile the existing flat string catalogs for a complete CLT bundle.
 for name in ['Localizable','InfoPlist']:

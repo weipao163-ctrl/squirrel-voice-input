@@ -38,10 +38,11 @@ final class StreamingSession: NSObject, VoiceSession, URLSessionWebSocketDelegat
         origin:pressUptime == nil ? .helperStart : .physicalPress,referenceUptime:pressUptime ?? accepted)
     diagnostics.record(.helperAccepted,at:accepted)
   }
-  func start(key: String) {
+  func start(key: String?) {
     queue.async { [self] in
       do {
         try self.settings.validate(requireReady:true)
+        guard let key else { throw SettingsError.invalid("请先配置所选云服务的 API Key。") }
         try VoiceCredential.validate(key)
         let endpoint = try self.settings.endpoint()
         var request = URLRequest(url: endpoint); request.timeoutInterval = Double(self.settings.connectSeconds)

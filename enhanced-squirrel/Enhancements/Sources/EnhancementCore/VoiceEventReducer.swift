@@ -35,6 +35,7 @@ public struct VoiceEventReducer {
   public mutating func receive(_ data: Data) throws -> VoiceEventDecision {
     guard !state.terminal else { return .ignoredTerminal }
     do {
+      guard !state.settings.model.isLocal else { throw SettingsError.invalid("本地语音会话不接受云服务消息。") }
       if state.settings.model.isDoubao {
         let value=try DoubaoProtocol.response(data)
         if let code=value.errorCode {
