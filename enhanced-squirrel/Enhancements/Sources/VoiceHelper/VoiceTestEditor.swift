@@ -2,9 +2,8 @@ import AppKit
 import SwiftUI
 import EnhancementCore
 
-// A real native text editor. Only this view's focused local hotkey monitor can
-// start its test; no global keyboard monitor, synthetic paste, or external IMK
-// target is involved.
+// A native editor with its own local hotkey and mouse gestures. Test results
+// are delivered back to this editor through the existing insertion checks.
 struct VoiceTestEditor:NSViewRepresentable {
   @ObservedObject var model:HelperModel
   func makeNSView(context:Context) -> NSScrollView {
@@ -17,7 +16,7 @@ struct VoiceTestEditor:NSViewRepresentable {
     editor.autoresizingMask=[.width]; editor.textContainer?.widthTracksTextView=true
     editor.minSize=NSSize(width:0,height:130); editor.maxSize=NSSize(width:CGFloat.greatestFiniteMagnitude,height:CGFloat.greatestFiniteMagnitude)
     editor.setAccessibilityLabel("语音输入测试框")
-    editor.setAccessibilityHelp("可直接编辑文字。聚焦此框后按住配置的语音热键说话，松开后完整结果插入当前光标处。会上传音频并可能计费。")
+    editor.setAccessibilityHelp("可直接编辑文字。启用左键长按时，在框内按住左键说话。也可使用已配置的语音热键。松开后完整结果插入当前光标处。")
     editor.string=model.voiceTestText
     let scroll=NSScrollView(); scroll.documentView=editor; scroll.hasVerticalScroller=true; scroll.borderType = .bezelBorder
     model.testEditorController.attach(editor)
@@ -38,6 +37,16 @@ struct VoiceTestEditor:NSViewRepresentable {
       let accepted=super.resignFirstResponder()
       if accepted { model?.testEditorController.blur() }; return accepted
     }
+    override func mouseDown(with event: NSEvent) {
+      let controller = model?.testEditorController
+      controller?.beginMouseHold(in: self, event: event)
+      super.mouseDown(with: event)
+      // NSTextView can consume mouse-up in its private selection loop.
+      if NSEvent.pressedMouseButtons & 1 == 0 {
+        controller?.updateMouseHold(at: ProcessInfo.processInfo.systemUptime,
+                                    leftPressed: false, location: NSEvent.mouseLocation)
+      }
+    }
     func textDidChange(_ notification:Notification) {
       model?.voiceTestText=string; model?.testEditorChanged()
     }
@@ -53,8 +62,12 @@ final class VoiceTestEditorController {
   private var monitor:Any?
   private var focused=false
   private var consumed:Set<UInt16>=[]
+  private var mouseCycle = MouseHoldCycle()
+  private var mouseTimer: Timer?
+  private var mouseDeadline: TimeInterval = 0
+  private var mousePressID: UUID?
   init(model:HelperModel) { self.model=model }
-  deinit { removeMonitor() }
+  deinit { mouseTimer?.invalidate(); removeMonitor() }
   func attach(_ editor:VoiceTestEditor.TestTextView) { self.editor=editor }
   func detach(_ editor:VoiceTestEditor.TestTextView) {
     guard self.editor === editor else { return }; blur(); self.editor=nil
@@ -74,11 +87,16 @@ final class VoiceTestEditorController {
     settleMonitor()
   }
   func stopOwned(cancel:Bool) {
+    endMouseHold(cancel: cancel)
     let id=pressID; pressID=nil; keys.cancel()
     if let id { model?.testHold(cloud:true,action:cancel ? .cancel(id) : .release(id)) }
   }
   // Called on page/window changes, sleeping, cancellation or configuration modes.
-  func cancelLifecycle() { focused=false; pressID=nil; keys.cancel(); settleMonitor() }
+  func cancelLifecycle() {
+    focused=false; pressID=nil; keys.cancel()
+    resetMouseHold()
+    settleMonitor()
+  }
   func restoreFocusIfNeeded() {
     if let editor, !editor.isHiddenOrHasHiddenAncestor, editor.window?.isKeyWindow == true, editor.window?.firstResponder === editor { focus(editor) }
   }
@@ -92,11 +110,96 @@ final class VoiceTestEditorController {
     }
     return nil
   }
+  func beginMouseHold(in editor: VoiceTestEditor.TestTextView, event: NSEvent) {
+    if mouseCycle.held {
+      endMouseHold(cancel: true)
+      return
+    }
+    guard let model, self.editor === editor, let window = editor.window, window === event.window,
+          window.isKeyWindow, editor.isEditable, !editor.isHiddenOrHasHiddenAncestor,
+          editor.visibleRect.contains(editor.convert(event.locationInWindow, from: nil)),
+          model.draft.voice.mouseHoldEnabled, model.editorVoiceReadiness == nil else { return }
+    let modified = !event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty
+    guard event.clickCount == 1, !modified else { return }
+    let point = window.convertPoint(toScreen: event.locationInWindow)
+    mouseCycle = MouseHoldCycle(holdSeconds: model.draft.voice.mouseHoldSeconds)
+    guard mouseCycle.press(at: event.timestamp, x: point.x, y: point.y, eligible: true,
+                           singleClick: true, modified: false) else {
+      resetMouseHold()
+      return
+    }
+    mouseDeadline = event.timestamp + mouseCycle.holdSeconds
+    let timer = Timer(timeInterval: 0.02, repeats: true) { [weak self] _ in
+      self?.updateMouseHold(at: ProcessInfo.processInfo.systemUptime,
+                            leftPressed: NSEvent.pressedMouseButtons & 1 != 0,
+                            location: NSEvent.mouseLocation)
+    }
+    mouseTimer = timer
+    // AppKit runs a nested event-tracking loop for native text selection.
+    RunLoop.main.add(timer, forMode: .common)
+    RunLoop.main.add(timer, forMode: .eventTracking)
+  }
+
+  func updateMouseHold(at now: TimeInterval, leftPressed: Bool, location: NSPoint) {
+    guard mouseCycle.held else { return }
+    // Check the release location as well, in case AppKit consumed a drag.
+    if mouseCycle.moved(x: location.x, y: location.y) == .cancel {
+      endMouseHold(cancel: true)
+      return
+    }
+    guard let model, model.draft.voice.mouseHoldEnabled else {
+      endMouseHold(cancel: true)
+      return
+    }
+    guard leftPressed else {
+      endMouseHold(cancel: false)
+      return
+    }
+    guard mouseCycle.pending else {
+      if !mouseCycle.recording { resetMouseHold() }
+      return
+    }
+    guard now >= mouseDeadline else { return }
+    guard isFocused else { resetMouseHold(); return }
+    let readiness = model.editorVoiceReadiness
+    if mouseCycle.deadline(at: now, leftPressed: true, eligible: readiness == nil) == .start {
+      let id = UUID()
+      mousePressID = id
+      model.testHold(cloud: true, action: .start(id), intoTestEditor: true)
+    } else {
+      if let readiness { model.status = readiness }
+      resetMouseHold()
+    }
+  }
+
+  private func endMouseHold(cancel: Bool) {
+    let id = mousePressID
+    resetMouseHold()
+    if let id {
+      model?.testHold(cloud: true, action: cancel ? .cancel(id) : .release(id))
+    }
+  }
+
+  private func resetMouseHold() {
+    mouseTimer?.invalidate()
+    mouseTimer = nil
+    mousePressID = nil
+    _ = mouseCycle.release()
+  }
+
   private func installMonitor() {
     guard monitor == nil else { return }
-    monitor=NSEvent.addLocalMonitorForEvents(matching:[.keyDown,.keyUp,.flagsChanged,.leftMouseDown]) { [weak self] event in
+    monitor=NSEvent.addLocalMonitorForEvents(matching:[.keyDown,.keyUp,.flagsChanged,.leftMouseDown,.leftMouseUp]) { [weak self] event in
       guard let self, let model=self.model else { return event }
       if (model.recordingKeys || model.testingKeys) && self.consumed.isEmpty { return event }
+      if event.type == .leftMouseUp {
+        if let window = event.window {
+          self.updateMouseHold(at: event.timestamp, leftPressed: false, location: window.convertPoint(toScreen: event.locationInWindow))
+        } else {
+          self.endMouseHold(cancel: false)
+        }
+        return event
+      }
       if event.type == .leftMouseDown {
         if self.pressID != nil { model.testEditorChanged() }
         return event

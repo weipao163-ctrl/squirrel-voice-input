@@ -336,7 +336,7 @@ struct SettingsView: View {
   var body:some View {
     VStack(alignment:.leading,spacing:12) {
       Text("增强输入设置").font(.title2)
-      Text("隔离开发目录，不修改 ~/Library/Rime。两项功能独立，语音默认关闭；任何测试结论均按实际层级显示。").foregroundStyle(.secondary)
+      Text("首次使用语音时，请允许麦克风访问。").foregroundStyle(.secondary)
       TabView(selection:$model.settingsTab) {
         ScrollView {
           Form {
@@ -514,11 +514,18 @@ struct SettingsView: View {
             Text("勾选后显示在光标附近；未勾选时显示在当前屏幕下方中央、程序坞上方。透明度 0% 为不透明。保存后从下一次语音输入生效；应用未提供光标位置时使用默认位置。").font(.caption).foregroundStyle(.secondary)
             Text("松开热键后，完整文字会自动输入当前目标，浮窗随即关闭。此选项仅控制实时预览；目标改变或识别失败时仍显示可恢复的草稿。").font(.caption)
             Section("语音输入测试") {
-              Text("点击下面的文本框，按住 \(model.draft.voice.binding?.label ?? "已配置的语音热键") 说话，松开后整段输入。实时识别同时显示在正常语音浮窗中；可在框内打字、选中文字或调整光标。").font(.caption)
+              if model.draft.voice.mouseHoldEnabled {
+                Text("在下方测试框内按住左键至少 \(model.draft.voice.mouseHoldSeconds, specifier: "%.1f") 秒，浮窗出现后说话，松开后将完整结果填入测试框。").font(.caption)
+              }
+              if let binding = model.draft.voice.binding {
+                Text("聚焦下方测试框后，也可按住 \(binding.label) 说话。").font(.caption)
+              } else if !model.draft.voice.mouseHoldEnabled {
+                Text("请开启左键长按或设置语音热键，再在下方测试框内试用。").font(.caption)
+              }
               Text(model.draft.voice.model.isLocal ? "测试音频在这台 Mac 上识别。测试使用当前表单，语音总开关可保持关闭。" : "测试会真实采音并向当前选择的语音服务上传音频，可能计费。使用当前表单配置；语音总开关可保持关闭。测试内容仅在此窗口内存中，关闭应用后丢弃。").font(.caption).foregroundStyle(.secondary)
               VoiceTestEditor(model:model).frame(height:140)
               Text(model.voiceTestHint).font(.caption).accessibilityIdentifier("voiceTestHint")
-              Text(model.draft.voice.model.isLocal ? "先准备 Apple 本地语音、设置语音热键并授权麦克风。按 Esc 可取消测试。" : "先设置所选服务的密钥、服务信息和语音热键，并主动授权麦克风。未就绪时不会开麦；Esc、切页、切窗或离开测试框会取消测试。").font(.caption)
+              Text(model.draft.voice.model.isLocal ? "准备 Apple 本地语音并授权麦克风后即可试用。按 Esc 可取消测试。" : "请填写所选服务的凭据，并授权麦克风。按 Esc 可取消测试。").font(.caption)
             }
             ProgressView(value:model.level)
             HStack {
@@ -530,7 +537,7 @@ struct SettingsView: View {
               HoldButton(title:model.draft.voice.model.isLocal ? "按住本地识别（仅预览）" : "按住云识别（仅预览）") { model.testHold(cloud:true,action:$0) }
             }
             Text("测试按钮也可用 Tab 聚焦后按住空格；松开停止，Esc 取消。只是设置页测试，不改变生产语音绑定；辅助技术的单次点击不是按住录音。").font(.caption)
-            Text("下方按钮仅预览识别草稿；要体验正常输入，请聚焦上面的测试框并按住配置的语音热键。未保存修改不改变生产设置。")
+            Text("测试按钮在浮窗里预览结果。使用上方测试框可试用完整文字输入。")
             Text(model.preview).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
             if !model.preview.isEmpty { Text(model.previewIsComplete ? "已收到整次任务的完整最终文字；仅在本窗口展示。" : "临时或可能不完整的草稿；不是完整任务确认。").font(.caption) }
             HStack {

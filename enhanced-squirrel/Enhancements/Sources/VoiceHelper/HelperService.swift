@@ -31,7 +31,7 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
   @Published private(set) var preview = ""
   @Published private(set) var previewIsComplete=false
   @Published var voiceTestText=""
-  @Published private(set) var voiceTestHint="点击测试框，再按住配置的语音热键说话；松开后整段输入。"
+  @Published private(set) var voiceTestHint="在测试框按住已启用的触发键说话，松开后整段输入。"
   lazy var testEditorController=VoiceTestEditorController(model:self)
   private var testInsertion:VoiceTestInsertion?
   private var insertingTestResult=false
@@ -540,7 +540,7 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
     refreshMicrophoneAuthorization()
     guard !requestingMicrophone else { return }
     guard microphoneAuthorization == .notDetermined else {
-      status = microphoneAuthorization == .authorized ? "麦克风已允许。按住配置的语音热键或测试按钮才会录音。" : "系统已记录麦克风权限。请点击“打开系统麦克风设置”查看或开启，返回后自动刷新。"
+      status = microphoneAuthorization == .authorized ? "麦克风已允许。按住已启用的语音触发键或测试按钮即可录音。" : "系统已记录麦克风权限。请点击“打开系统麦克风设置”查看或开启，返回后自动刷新。"
       return
     }
     requestingMicrophone=true
@@ -779,7 +779,7 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
   }
   var hasEditorVoiceSession:Bool { testSession && activeID != nil && testInsertion != nil }
   var editorVoiceReadiness:String? {
-    if testEditorController.editor?.hasMarkedText() == true { return "请先确认或取消测试框中的拼音组合，再按住语音热键。没有开始采音。" }
+    if testEditorController.editor?.hasMarkedText() == true { return "请先确认或取消测试框中的拼音组合，再触发语音。" }
     guard active == nil, testAudio == nil,
           !recordingKeys, !testingKeys, !waitingKeyRelease else { return "请先结束上一段录音、收尾或其他测试，再完整松开热键重试。" }
     do {
@@ -955,8 +955,8 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
   func clearVoiceBinding() {
     stopAll(cancel:true)
     draft.voice.binding=nil
-    draft.voice.enabled=false
-    status="语音热键已清除，语音输入已关闭；尚未保存，点击“保存并应用”后生效。"
+    if !draft.voice.mouseHoldEnabled { draft.voice.enabled=false }
+    status="语音热键已清除。点击“保存并应用”后生效。"
   }
   func finishKeyMode(cancel: Bool) {
     recordingKeys = false; testingKeys = false

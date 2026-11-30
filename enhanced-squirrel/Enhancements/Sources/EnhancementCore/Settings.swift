@@ -161,9 +161,9 @@ public struct VoiceSettings: Codable, Equatable {
       }
     }
   }
-  public var enabled = false
+  public var enabled = true
   public var binding: TriggerBinding?
-  public var mouseHoldEnabled = false
+  public var mouseHoldEnabled = true
   public var mouseHoldSeconds: TimeInterval = MouseHoldTiming.defaultSeconds
   public var region: Region? = nil
   public var workspace = ""
@@ -192,7 +192,8 @@ public struct VoiceSettings: Codable, Equatable {
     enabled = try values.decodeIfPresent(Bool.self,forKey:.enabled) ?? false
     binding = try values.decodeIfPresent(TriggerBinding.self,forKey:.binding)
     mouseHoldEnabled = try values.decodeIfPresent(Bool.self,forKey:.mouseHoldEnabled) ?? false
-    mouseHoldSeconds = try values.decodeIfPresent(TimeInterval.self,forKey:.mouseHoldSeconds) ?? MouseHoldTiming.defaultSeconds
+    // A saved profile without mouse fields predates the first-install defaults.
+    mouseHoldSeconds = try values.decodeIfPresent(TimeInterval.self,forKey:.mouseHoldSeconds) ?? 1
     region = try values.decodeIfPresent(Region.self,forKey:.region)
     workspace = try values.decodeIfPresent(String.self,forKey:.workspace) ?? ""
     credentialReference = try values.decodeIfPresent(String.self,forKey:.credentialReference)
@@ -256,7 +257,11 @@ public struct Settings: Codable, Equatable {
     return ["luna_pinyin": profile]
   }
   public static var disabledFallback: Settings {
-    var value = Settings(); value.letters = [:]; return value
+    var value = Settings()
+    value.letters = [:]
+    value.voice.enabled = false
+    value.voice.mouseHoldEnabled = false
+    return value
   }
   public func validate() throws {
     guard version == 1 else { throw SettingsError.invalid("不支持的配置版本；保留原文件，不覆盖。") }

@@ -27,7 +27,7 @@ final class CoreTests:XCTestCase {
   }
   func testMouseHoldSettingsRejectInvalidDelayEvenWhenFeatureDisabled() {
     for seconds in [0.0,0.0999,3.0001,Double.nan,Double.infinity,-Double.infinity] {
-      var voice=VoiceSettings(); voice.mouseHoldSeconds=seconds
+      var voice=VoiceSettings(); voice.enabled=false; voice.mouseHoldEnabled=false; voice.mouseHoldSeconds=seconds
       XCTAssertThrowsError(try voice.validate())
       var cycle=MouseHoldCycle(holdSeconds:seconds)
       XCTAssertFalse(cycle.press(at:10,x:0,y:0,eligible:true,singleClick:true,modified:false))
@@ -63,6 +63,7 @@ final class CoreTests:XCTestCase {
   func testMouseHoldCanBeEnabledWithoutReplacingKeyboardBinding() throws {
     var settings=VoiceSettings(model: .streaming); settings.enabled=true
     settings.region = .beijing; settings.workspace="workspace"; settings.credentialReference="saved-reference"
+    settings.mouseHoldEnabled=false
     XCTAssertThrowsError(try settings.validate())
     settings.mouseHoldEnabled=true
     XCTAssertNoThrow(try settings.validate())
@@ -72,14 +73,14 @@ final class CoreTests:XCTestCase {
     XCTAssertEqual(settings.binding,TriggerBinding(codes:[58,61]))
     XCTAssertNoThrow(try settings.validate())
   }
-  func testMouseHoldShortClickAndExactOneSecondStart() {
+  func testMouseHoldShortClickAndExactDefaultStart() {
     var cycle=MouseHoldCycle()
     XCTAssertTrue(cycle.press(at:10,x:0,y:0,eligible:true,singleClick:true,modified:false))
-    XCTAssertEqual(cycle.deadline(at:10.99,leftPressed:true,eligible:true),.none)
+    XCTAssertEqual(cycle.deadline(at:10.29,leftPressed:true,eligible:true),.none)
     XCTAssertEqual(cycle.release(),.none)
     XCTAssertEqual(cycle.deadline(at:11,leftPressed:true,eligible:true),.none)
     XCTAssertTrue(cycle.press(at:20,x:0,y:0,eligible:true,singleClick:true,modified:false))
-    XCTAssertEqual(cycle.deadline(at:21,leftPressed:true,eligible:true),.start)
+    XCTAssertEqual(cycle.deadline(at:20.3,leftPressed:true,eligible:true),.start)
     XCTAssertEqual(cycle.deadline(at:21.1,leftPressed:true,eligible:true),.none)
     XCTAssertEqual(cycle.release(),.stop)
     XCTAssertEqual(cycle.release(),.none)
@@ -102,12 +103,12 @@ final class CoreTests:XCTestCase {
     XCTAssertEqual(cycle.deadline(at:11,leftPressed:true,eligible:true),.none)
     _ = cycle.release()
     _ = cycle.press(at:20,x:0,y:0,eligible:true,singleClick:true,modified:false)
-    XCTAssertEqual(cycle.deadline(at:21,leftPressed:true,eligible:true),.start)
+    XCTAssertEqual(cycle.deadline(at:20.3,leftPressed:true,eligible:true),.start)
     XCTAssertEqual(cycle.moved(x:7,y:0),.cancel)
     XCTAssertEqual(cycle.release(),.none)
   }
   func testMouseHoldDelayedCallbackMissingReleaseAndFocusLossDoNotStart() {
-    for (time,pressed,eligible) in [(11.6,true,true),(9.0,true,true),(Double.nan,true,true),(11.0,false,true),(11.0,true,false)] {
+    for (time,pressed,eligible) in [(10.9,true,true),(9.0,true,true),(Double.nan,true,true),(10.3,false,true),(10.3,true,false)] {
       var cycle=MouseHoldCycle()
       _ = cycle.press(at:10,x:0,y:0,eligible:true,singleClick:true,modified:false)
       XCTAssertEqual(cycle.deadline(at:time,leftPressed:pressed,eligible:eligible),.none)
@@ -117,7 +118,7 @@ final class CoreTests:XCTestCase {
   func testMouseHoldInterruptedPressRequiresReleaseBeforeRearming() {
     var cycle=MouseHoldCycle()
     _ = cycle.press(at:10,x:0,y:0,eligible:true,singleClick:true,modified:false)
-    XCTAssertEqual(cycle.deadline(at:11,leftPressed:true,eligible:true),.start)
+    XCTAssertEqual(cycle.deadline(at:10.3,leftPressed:true,eligible:true),.start)
     XCTAssertEqual(cycle.interrupt(),.cancel)
     XCTAssertEqual(cycle.interrupt(),.none)
     XCTAssertFalse(cycle.press(at:12,x:0,y:0,eligible:true,singleClick:true,modified:false))
@@ -459,7 +460,7 @@ final class CoreTests:XCTestCase {
     XCTAssertEqual(try JSONDecoder().decode(LetterProfile.self,from:Data("{}".utf8)).keys,"asdfghjkl")
     let old=try JSONDecoder().decode(LetterProfile.self,from:Data("{\"keys\":\"abcdefghi\"}".utf8))
     XCTAssertEqual(old.keys,"abcdefghi")
-    XCTAssertFalse(Settings().voice.enabled); XCTAssertNil(Settings().voice.binding)
+    XCTAssertTrue(Settings().voice.enabled); XCTAssertNil(Settings().voice.binding)
   }
   func testVoiceRegionRequiresExplicitChoiceAndDNSWorkspace() throws {
     var settings=VoiceSettings(model: .streaming); settings.workspace="ws-test"
@@ -597,7 +598,8 @@ final class CoreTests:XCTestCase {
     XCTAssertGreaterThan(try encoder.encode(value).count,256*1024)
     let bad=Data("{broken}".utf8)
     try bad.write(to:store.url); try compact.write(to:store.url.appendingPathExtension("last-valid"))
-    XCTAssertEqual(store.lastValidReadOnly(),value)
+    var disabled = value; disabled.voice.enabled = false
+    XCTAssertEqual(store.lastValidReadOnly(),disabled)
     XCTAssertThrowsError(try store.restoreLastValid(expectedRevision:10))
     XCTAssertEqual(try Data(contentsOf:store.url),bad)
     XCTAssertEqual(try Data(contentsOf:store.url.appendingPathExtension("last-valid")),compact)
@@ -638,7 +640,8 @@ final class CoreTests:XCTestCase {
     var value=Settings(); value.revision=UInt64.max
     let bad=Data("{broken}".utf8),backup=try JSONEncoder().encode(value)
     try bad.write(to:store.url); try backup.write(to:store.url.appendingPathExtension("last-valid"))
-    XCTAssertEqual(store.lastValidReadOnly(),value)
+    var disabled = value; disabled.voice.enabled = false
+    XCTAssertEqual(store.lastValidReadOnly(),disabled)
     XCTAssertThrowsError(try store.restoreLastValid(expectedRevision:UInt64.max))
     XCTAssertEqual(try Data(contentsOf:store.url),bad)
     XCTAssertEqual(try Data(contentsOf:store.url.appendingPathExtension("last-valid")),backup)
@@ -654,7 +657,8 @@ final class CoreTests:XCTestCase {
     let saved=try store.save(value); XCTAssertEqual(saved.revision,UInt64.max)
     XCTAssertEqual(try store.load(),saved)
     XCTAssertThrowsError(try store.save(saved)); XCTAssertEqual(try store.load(),saved)
-    XCTAssertEqual(store.lastValidReadOnly(),value)
+    var disabled = value; disabled.voice.enabled = false
+    XCTAssertEqual(store.lastValidReadOnly(),disabled)
   }
   func testVoiceTargetEligibilityRequiresCurrentForegroundNonsecureEnabledEvidence() {
     func allowed(pid:Int32? = 7,bundle:String? = "example.editor",client:String? = "example.editor",
@@ -1430,7 +1434,12 @@ final class CoreTests:XCTestCase {
     var settings = Settings()
     XCTAssertEqual(settings.voice.model,.appleLocal)
     XCTAssertFalse(settings.voice.model.supportsNativePolish)
-    settings.voice.enabled = true
+    XCTAssertTrue(settings.voice.enabled)
+    XCTAssertTrue(settings.voice.mouseHoldEnabled)
+    XCTAssertEqual(settings.voice.mouseHoldSeconds, 0.3)
+    XCTAssertNil(settings.voice.binding)
+    try settings.validate()
+    settings.voice.mouseHoldEnabled = false
     XCTAssertThrowsError(try settings.validate())
     settings.voice.binding = TriggerBinding(codes:[58])
     try settings.validate()
@@ -1962,20 +1971,23 @@ final class CoreTests:XCTestCase {
     }
   }
 
-  func testFreshSettingsEnableBundledPinyinWithoutVoice() throws {
+  func testFreshSettingsEnableBundledPinyinAndVoice() throws {
     let fresh = Settings()
     XCTAssertEqual(Set(fresh.letters.keys), ["luna_pinyin"])
     let profile = try XCTUnwrap(fresh.letters["luna_pinyin"])
     XCTAssertTrue(profile.enabled); XCTAssertTrue(profile.hideCandidates)
     XCTAssertTrue(profile.useDefaultAppearance)
     XCTAssertEqual(profile.keys,"asdfghjkl"); XCTAssertEqual(profile.pageSize,9)
-    XCTAssertFalse(fresh.voice.enabled); XCTAssertNil(fresh.voice.binding)
+    XCTAssertTrue(fresh.voice.enabled); XCTAssertNil(fresh.voice.binding)
     try fresh.validate()
   }
   func testSavedEmptyAndDisabledProfilesRemainUnchanged() throws {
     var saved = Settings(); saved.letters = [:]; saved.revision = 14
+    saved.voice.enabled = false; saved.voice.mouseHoldEnabled = false
+    saved.voice.mouseHoldSeconds = 1.7; saved.voice.model = .streaming
     let empty = try JSONDecoder().decode(Settings.self,from:JSONEncoder().encode(saved))
     XCTAssertTrue(empty.letters.isEmpty); XCTAssertEqual(empty.revision,14)
+    XCTAssertEqual(empty.voice,saved.voice)
     saved.letters["luna_pinyin"] = LetterProfile()
     let disabled = try JSONDecoder().decode(Settings.self,from:JSONEncoder().encode(saved))
     XCTAssertFalse(try XCTUnwrap(disabled.letters["luna_pinyin"]).enabled)
@@ -1995,6 +2007,7 @@ final class CoreTests:XCTestCase {
     XCTAssertEqual(try Data(contentsOf:file),corrupt)
     XCTAssertTrue(Settings.disabledFallback.letters.isEmpty)
     XCTAssertFalse(Settings.disabledFallback.voice.enabled)
+    XCTAssertFalse(Settings.disabledFallback.voice.mouseHoldEnabled)
   }
   func testSharedDefaultIsAdoptedOnlyWithProvenanceAndNoUserPatch() throws {
     let original = ["ascii_composer","speller","selector"]

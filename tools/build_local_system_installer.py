@@ -12,7 +12,6 @@ import plistlib
 import shutil
 import subprocess
 import tempfile
-from datetime import datetime
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -54,7 +53,7 @@ def main():
     assert old['CFBundleIdentifier'] == new['CFBundleIdentifier']
     assert old['SquirrelEnhancementCertificateSHA1'] == new['SquirrelEnhancementCertificateSHA1']
     app_version = new['CFBundleShortVersionString']
-    version = '0.1.' + datetime.now().strftime('%Y%m%d') + '.' + app_version.rsplit('.', 1)[1]
+    version = app_version
     work = Path(tempfile.mkdtemp(prefix=f'.local-preserved-update-{app_version}-', suffix='.noindex',
                                  dir=ROOT / 'enhanced-squirrel/build'))
     scripts = work / 'scripts'

@@ -3,7 +3,7 @@ import Foundation
 public enum MouseHoldAction: Equatable { case none, start, stop, cancel }
 
 public enum MouseHoldTiming {
-  public static let defaultSeconds: TimeInterval = 1
+  public static let defaultSeconds: TimeInterval = 0.3
   public static let range: ClosedRange<TimeInterval> = 0.1...3
   public static func valid(_ value: TimeInterval) -> Bool { value.isFinite && range.contains(value) }
 }

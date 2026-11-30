@@ -35,12 +35,12 @@ private final class FakeVoiceSession:VoiceSession {
     update(VoiceUpdate(identity:identity,phase:.recording,text:"离线夹具",complete:false,
       level:Double(number%100)/100,duration:Double(number)/100),timeline.snapshot(phase:.recording))
   }
-  func finish(_ phase:VoicePhase) {
+  func finish(_ phase:VoicePhase, text:String = "") {
     let now=ProcessInfo.processInfo.systemUptime
     var timeline=VoiceDiagnosticTimeline(identity:identity,revision:nil,mode:.production,
       origin:.helperStart,referenceUptime:now)
     timeline.record(phase == .ready ? .taskFinished : .cancelled,at:now)
-    update(VoiceUpdate(identity:identity,phase:phase,text:"",complete:phase == .ready),timeline.snapshot(phase:phase))
+    update(VoiceUpdate(identity:identity,phase:phase,text:text,complete:phase == .ready),timeline.snapshot(phase:phase))
   }
 }
 
@@ -180,7 +180,7 @@ private final class FakeVoiceSession:VoiceSession {
     connectionModel.newKey="unsafe\nfixture"; connectionModel.checkConnectionAutomatically()
     check("invalid_header_is_local_error_without_token_echo",probeTasks.count == 3 && connectionModel.connectionError != nil && !connectionModel.connectionStatus.contains("unsafe"))
     let keyReadBase=base.appendingPathComponent("key-read-fixture")
-    var keySettings=Settings(); keySettings.voice.model = .streaming; keySettings.voice.credentialReference=UUID().uuidString
+    var keySettings=Settings(); keySettings.voice.model = .streaming; keySettings.voice.enabled = false; keySettings.voice.credentialReference=UUID().uuidString
     _ = try SettingsStore(url:keyReadBase.appendingPathComponent("settings.json")).save(keySettings)
     let readGate=DispatchSemaphore(value:0)
     var pendingProbeCount=0
@@ -696,7 +696,72 @@ private final class FakeVoiceSession:VoiceSession {
     check("foreign_session_cannot_write_editor",editor.string == "原文")
     model.draft.voice.model = .streaming
     check("missing_api_key_is_not_ready",model.editorVoiceReadiness?.contains("API Key") == true)
-    model.stopAll(cancel:true); model.testEditorController.detach(editor); window.orderOut(nil)
+    model.stopAll(cancel:true)
+    model.testEditorController.detach(editor)
+    var mouseSessions:[FakeVoiceSession] = []
+    let mouseModel = HelperModel(baseDirectory:base.appendingPathComponent("test-editor-mouse-fixture"),
+      automaticConnectionCheck:false, sessionFactory:{ identity,_,_,_,_,update in
+        let session = FakeVoiceSession(identity:identity,update:update)
+        mouseSessions.append(session)
+        return session
+      })
+    window.makeFirstResponder(nil)
+    editor.model = mouseModel
+    mouseModel.testEditorController.attach(editor)
+    let mouseController = mouseModel.testEditorController
+    let pointInWindow = editor.convert(NSPoint(x:40,y:25), to:nil)
+    let point = window.convertPoint(toScreen:pointInWindow)
+    func mouseDown(at time:TimeInterval, clicks:Int = 1, flags:NSEvent.ModifierFlags = []) {
+      let event = NSEvent.mouseEvent(with:.leftMouseDown,location:pointInWindow,modifierFlags:flags,
+        timestamp:time,windowNumber:window.windowNumber,context:nil,eventNumber:1,clickCount:clicks,pressure:1)!
+      mouseController.beginMouseHold(in:editor,event:event)
+    }
+    func mouseUpdate(at time:TimeInterval, held:Bool = true, offset:CGFloat = 0) {
+      mouseController.updateMouseHold(at:time,leftPressed:held,location:NSPoint(x:point.x+offset,y:point.y))
+    }
+    editor.string = "原文"
+    editor.setSelectedRange(NSRange(location:2,length:0))
+    mouseDown(at:100)
+    window.makeFirstResponder(editor) // The first click gives the editor focus.
+    mouseUpdate(at:100.29)
+    check("test_editor_first_left_press_waits_for_default_threshold",mouseSessions.isEmpty)
+    mouseUpdate(at:100.3)
+    mouseSessions.last?.pulse(1)
+    let mousePanel = NSApp.windows.first { $0.title == "语音输入测试 · 实时预览" && $0.isVisible }
+    check("test_editor_left_hold_shows_preview_without_keyboard_binding",
+      mouseSessions.count == 1 && mouseSessions.last?.starts == 1 && mouseSessions.last?.startedKey == nil && mousePanel != nil)
+    check("test_editor_mouse_partial_leaves_text_untouched",editor.string == "原文")
+    mouseUpdate(at:100.5,held:false)
+    mouseUpdate(at:100.6,held:false)
+    check("test_editor_mouse_release_finishes_once",mouseSessions.last?.releases == [.guiReleased])
+    mouseSessions.last?.finish(.ready,text:"测试语音")
+    check("test_editor_mouse_final_inserts_at_caret",editor.string == "原文测试语音" && mousePanel?.isVisible == false)
+    mouseDown(at:101); mouseUpdate(at:101.1,held:false); mouseUpdate(at:101.4)
+    mouseDown(at:102); mouseUpdate(at:102.1,offset:8); mouseUpdate(at:102.4); mouseUpdate(at:102.5,held:false)
+    mouseDown(at:103,clicks:2); mouseUpdate(at:103.4); mouseUpdate(at:103.5,held:false)
+    mouseDown(at:104,flags:[.shift]); mouseUpdate(at:104.4); mouseUpdate(at:104.5,held:false)
+    check("test_editor_short_click_drag_double_click_and_modified_click_do_not_record",mouseSessions.count == 1)
+    mouseModel.draft.voice.mouseHoldSeconds = 0.6
+    mouseDown(at:105); mouseUpdate(at:105.3)
+    check("test_editor_uses_current_draft_delay",mouseSessions.count == 1)
+    mouseUpdate(at:105.6); mouseUpdate(at:105.7,offset:8)
+    check("test_editor_drag_after_start_cancels_without_insert",
+      mouseSessions.count == 2 && mouseSessions.last?.cancellations == 1 && editor.string == "原文测试语音")
+    mouseDown(at:106)
+    window.makeFirstResponder(nil)
+    mouseUpdate(at:106.7)
+    check("test_editor_focus_loss_disarms_pending_hold",mouseSessions.count == 2)
+    window.makeFirstResponder(editor)
+    mouseModel.draft.voice.mouseHoldEnabled = false
+    mouseDown(at:107); mouseUpdate(at:107.7); mouseUpdate(at:107.8,held:false)
+    check("test_editor_respects_disabled_left_hold",mouseSessions.count == 2)
+    mouseModel.draft.voice.mouseHoldEnabled = true
+    mouseModel.draft.voice.binding = TriggerBinding(codes:[58])
+    mouseModel.clearVoiceBinding()
+    check("clearing_keyboard_shortcut_preserves_enabled_mouse_voice",
+      mouseModel.draft.voice.enabled && mouseModel.draft.voice.binding == nil)
+    mouseController.detach(editor)
+    window.orderOut(nil)
     let result:[String:Any]=["checks":checks,"status":checks.allSatisfy{$0["passed"] as? Bool == true} ? "PASS" : "FAIL",
       "microphone_used":false,"cloud_calls":0,"input_source_changed":false,
       "layer":"real AppKit editor/overlay and actual Helper production admission/window lifecycle; injected session boundary and permission fixtures; not actual TCC, physical hotkeys, microphone or cloud"]
