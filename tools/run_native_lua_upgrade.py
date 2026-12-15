@@ -118,6 +118,7 @@ def main():
     build=subprocess.run(command,capture_output=True,text=True)
     if build.returncode: raise RuntimeError(build.stderr)
     suffix={
+      '6c8f7a71bb2a40a66a9ecd907c1552d8cd055810de1c8408b7dd9d606e4c69a9':'before-first-space-v1',
       'e6eeb8def9e9c96f9ff143c46c5eacc942fef0c38dfae718da0ee10a0db4694c':'before-0.1.25',
       'f08184f0e90c7e159529c0ec54b638561bf23ca3e400822d909108ab2e97d0af':'before-durable-learning-v1',
     }[hashlib.sha256(args.previous_lua.read_bytes()).hexdigest()]

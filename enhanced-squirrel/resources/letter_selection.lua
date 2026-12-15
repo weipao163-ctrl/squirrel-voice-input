@@ -66,9 +66,11 @@ local function publish(env)
   if env.literal then hide = true end
   hide = env.external_hide or hide
   if ctx:get_option("_hide_candidate") ~= hide then
+    -- Option changes can synchronously recompose and re-enter publish().
+    local was_writing = env.writing_hide
     env.writing_hide = true
     ctx:set_option("_hide_candidate", hide)
-    env.writing_hide = false
+    env.writing_hide = was_writing
   end
   property(ctx, KEYS, active and env.keys or "")
   property(ctx, PHASE, env.literal and "literal" or (active and (env.armed and "selecting" or "editing") or "off"))
@@ -311,10 +313,12 @@ function M.init(env)
   env.connections[#env.connections + 1] = ctx.option_update_notifier:connect(function(_, name)
     if name == "ascii_mode" or name == "letter_selection_disabled" then disarm(env) end
     if name == "_hide_candidate" and not env.writing_hide then
-      -- Foreign writers own the baseline; their hide=true wins. They should use a
-      -- separate ownership option when asserting an already-true shared option.
-      env.external_hide = ctx:get_option("_hide_candidate")
-      env.original_hide = env.external_hide
+      -- Visibility is transient. A repeated hide during composition must not
+      -- latch this window into passthrough mode. Only the explicit ownership
+      -- option below suspends selection on behalf of another component.
+      if not ctx:is_composing() or not enabled(env) then
+        env.original_hide = ctx:get_option("_hide_candidate")
+      end
       disarm(env)
     end
     if name == "letter_selection_external_hide" then
@@ -348,6 +352,9 @@ end
 function M.func(key, env)
   local ctx = env.engine.context
   connect_learning(env)
+  -- Check before synchronize() can make an old selection visible again.
+  -- A hidden menu cannot be confirmed with the same key that opens it.
+  if env.armed and ctx:get_option("_hide_candidate") then env.armed = false end
   synchronize(env)
   if key:release() then return NOOP end
   -- A shortcut is never a letter selection, even when its keycode is a letter.

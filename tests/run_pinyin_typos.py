@@ -52,7 +52,12 @@ return function(input, env)
     end
     memory:disconnect()
   end
-  for candidate in input:iter() do yield(candidate) end
+  for candidate in input:iter() do
+    if candidate.type == 'typo_correction' and ctx:get_option('_hide_candidate') then
+      ctx:set_property('unexpected_hidden_correction', 'yes')
+    end
+    yield(candidate)
+  end
 end
 """)
         engine = Rime(args.library, shared, user, [args.plugin])
@@ -64,6 +69,7 @@ end
             for code in ('jincghang', 'jingcang', 'jingchhang', 'jinfchang', 'rengongnengzhi'):
                 expected = '人工智能' if code == 'rengongnengzhi' else '经常'
                 harness.type(code)
+                assert not engine.property(harness.sid, 'unexpected_hidden_correction'), code
                 _, state = harness.key('space')
                 assert expected in state['candidates'][:3], (code, state)
                 index = state['candidates'].index(expected)
@@ -89,7 +95,7 @@ end
             engine.destroy_session(harness.sid)
         finally:
             engine.finalize()
-    print('PASS: four edit types, adjacent syllable reversal, complete commits, exact first choices and canonical learning after reopening')
+    print('PASS: deferred corrections, four edit types, adjacent syllable reversal, complete commits, exact first choices and canonical learning after reopening')
 
 
 if __name__ == '__main__':

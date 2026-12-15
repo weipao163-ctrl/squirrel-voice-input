@@ -196,7 +196,12 @@ function M.func(input,env)
   local ctx = env.engine.context
   local raw = ctx.input
   local seg = not ctx.composition:empty() and ctx.composition:back()
-  if not env.reference or not env.decoder or env.failed or #raw < 4 or #raw > 30 or not raw:match('^[a-z]+$') or ctx.caret_pos ~= #raw or
+  -- Toggling _hide_candidate off rebuilds the translation before the menu
+  -- opens. During two-stage editing, keep the original first candidate and
+  -- avoid enumerating and looking up every one-edit spelling of each prefix.
+  local editing = ctx:get_option('_hide_candidate') and
+    ctx:get_property('_letter_selection_hide_editing') == 'true'
+  if editing or not env.reference or not env.decoder or env.failed or #raw < 4 or #raw > 30 or not raw:match('^[a-z]+$') or ctx.caret_pos ~= #raw or
       not seg or seg.start ~= 0 or seg._end ~= #raw or not seg:has_tag('abc') or
       ctx:get_option('ascii_mode') or ctx:get_option('search_single_char') then
     for cand in input:iter() do yield(cand) end

@@ -1,0 +1,7 @@
+patch:
+  # For guarded_quick_completion. Insert after pinyin_typo_filter, before traditionalize.
+  "engine/filters/@before 9": "lua_filter@*selection_rank"
+  selection_rank:
+    dictionary: rime_ice
+    user_dict: rime_ice_selection_rank
+    enable_user_dict: true

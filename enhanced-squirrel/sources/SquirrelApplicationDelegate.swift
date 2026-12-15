@@ -23,6 +23,8 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   var showStatusIcon: Bool = true
   private var loadedStyleSchema: String?
   private var loadedStyleAppearance: CandidateAppearance?
+  private var dictionarySession: RimeSessionId = 0
+  private var dictionaryWarmup: DispatchWorkItem?
   var statusItem: NSStatusItem?
   let updateController = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
   var supportsGentleScheduledUpdateReminders: Bool {
@@ -174,6 +176,35 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
     if rimeAPI.start_maintenance(fullCheck) {
       _ = rimeAPI.deploy_config_file("squirrel.yaml", "config_version")
     }
+    scheduleDictionaryWarmup()
+  }
+
+  // Keep the shared dictionary handles alive between windows. The empty
+  // session never receives keys, has no client and is never lent to an editor.
+  func scheduleDictionaryWarmup(attempt: Int = 0) {
+    dictionaryWarmup?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.dictionaryWarmup = nil
+      if self.rimeAPI.is_maintenance_mode() {
+        if attempt < 20 { self.scheduleDictionaryWarmup(attempt: attempt + 1) }
+        return
+      }
+      if self.dictionarySession == 0 || !self.rimeAPI.find_session(self.dictionarySession) {
+        self.dictionarySession = self.rimeAPI.create_session()
+      }
+    }
+    dictionaryWarmup = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + (attempt == 0 ? 0 : 0.25), execute: work)
+  }
+
+  private func releaseDictionarySession() {
+    dictionaryWarmup?.cancel()
+    dictionaryWarmup = nil
+    if dictionarySession != 0 {
+      _ = rimeAPI.destroy_session(dictionarySession)
+      dictionarySession = 0
+    }
   }
 
   func loadSettings() {
@@ -256,6 +287,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     print("Squirrel is quitting.")
+    releaseDictionarySession()
     rimeAPI.cleanup_all_sessions()
     return .terminateNow
   }
@@ -387,8 +419,10 @@ private extension SquirrelApplicationDelegate {
   // Switching via the menu bar calls deactivateServer first, making this a
   // no-op.
   func finalizeStrandedComposition() {
-    let currentInputSourceID = SquirrelInstaller.currentInputSourceID() ?? ""
-    guard !currentInputSourceID.hasPrefix("org.rime.inputmethod.SquirrelEnhanced.Development") else { return }
+    // An unresolved source during focus transfer does not confirm a switch.
+    guard let currentInputSourceID = SquirrelInstaller.currentInputSourceID(),
+          !currentInputSourceID.isEmpty,
+          !currentInputSourceID.hasPrefix("org.rime.inputmethod.SquirrelEnhanced.Development") else { return }
     if let inputController = panel?.inputController {
       inputController.deactivateServer(inputController.client())
     }
@@ -404,6 +438,7 @@ private extension SquirrelApplicationDelegate {
   }
 
   func shutdownRime() {
+    releaseDictionarySession()
     config?.close()
     rimeAPI.finalize()
   }

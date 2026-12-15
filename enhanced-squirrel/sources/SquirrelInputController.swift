@@ -15,6 +15,7 @@ final class SquirrelInputController: IMKInputController {
   private static var unknownAppCnt: UInt = 0
 
   private weak var client: IMKTextInput?
+  private weak var previousActivationClient: IMKTextInput?
   private weak var applicationClient: IMKTextInput?
   private var applicationIdentifier: String?
   private let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
@@ -90,7 +91,10 @@ final class SquirrelInputController: IMKInputController {
     // Return true to consume the key event; return false to pass it to the client app.
     var handled = false
 
-    self.client ?= sender as? IMKTextInput
+    if let incoming = sender as? IMKTextInput, !(event.type == .keyUp && isPreviousClient(sender)) {
+      reconcileStartupInput(with: incoming)
+      self.client = incoming
+    }
     // IMK can activate an auxiliary client after the editor's controller.
     // Actual input delivery is stronger evidence than activation ordering.
     // Key-up alone must not let a late release reclaim another editor's UI.
@@ -157,6 +161,13 @@ final class SquirrelInputController: IMKInputController {
 
       let keyCode = event.keyCode
       var keyChars = event.charactersIgnoringModifiers
+      // A newly attached keyboard layout may supply just the actual text.
+      // Only accept a real unmodified ASCII letter. Never guess from key codes.
+      if keyChars?.isEmpty != false,
+         modifiers.intersection([.shift, .capsLock, .command, .control, .option, .function]).isEmpty,
+         let text = event.characters, text.utf8.count == 1, text.first?.isLetter == true {
+        keyChars = text
+      }
       let capitalModifiers = modifiers.isSubset(of: [.shift, .capsLock])
       if let code = keyChars?.first,
          (capitalModifiers && !code.isLetter) || (!capitalModifiers && !code.isASCII) {
@@ -241,8 +252,18 @@ final class SquirrelInputController: IMKInputController {
     CandidatePositionStatistics.shared.increment("input_owner_recovered")
   }
 
+  private func isPreviousClient(_ sender: Any?) -> Bool {
+    guard let sender = sender as? IMKTextInput, let client else { return false }
+    return sender !== client && sender === previousActivationClient
+  }
+
   override func activateServer(_ sender: Any!) {
-    finishStartupInput(commitRaw: true)
+    // IMK can deliver the first key before activation, or send a late blur
+    // from the old proxy after this controller has moved to a new editor.
+    if let incoming = sender as? IMKTextInput {
+      if let client, client !== incoming { previousActivationClient = client }
+      reconcileStartupInput(with: incoming)
+    }
     cancelPanelPositionUpdate()
     // The shared panel's last anchor belongs to the previous input target.
     NSApp.squirrelAppDelegate.panel?.hide()
@@ -283,9 +304,10 @@ final class SquirrelInputController: IMKInputController {
     } else {
       lastModifiers.remove(.capsLock)
     }
-    preedit = ""
-    _ = ensureRimeSession()
+    if startupEvents.isEmpty { preedit = "" }
+    let ready = ensureRimeSession()
     applyInputScriptMode()
+    if ready && !startupEvents.isEmpty { replayStartupInput() }
     if session != 0 {
       let state = rimeAPI.get_option(session, "ascii_mode")
       let label = readyRimeOptionLabels(api:rimeAPI,session:session,name:"ascii_mode",state:state)?.short
@@ -317,6 +339,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func deactivateServer(_ sender: Any!) {
+    guard !isPreviousClient(sender) else { return }
     enhancementInvalidated()
     inputGeneration &+= 1
     physicalKeys.lostLifecycle()
@@ -324,6 +347,7 @@ final class SquirrelInputController: IMKInputController {
     rimeAPI.set_property(session, "_letter_selection_reset", UUID().uuidString)
     hidePalettes()
     commitComposition(sender)
+    previousActivationClient = client
     client = nil
     applicationClient = nil; applicationIdentifier = nil
   }
@@ -337,6 +361,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func commitComposition(_ sender: Any!) {
+    guard !isPreviousClient(sender) else { return }
     if !startupEvents.isEmpty { finishStartupInput(commitRaw: true); return }
     self.client ?= sender as? IMKTextInput
     if session != 0 {
@@ -608,6 +633,15 @@ private extension SquirrelInputController {
     preedit = ""
   }
 
+  private func reconcileStartupInput(with incoming: IMKTextInput) {
+    guard let target = startupClient else { return }
+    if IsSecureEventInputEnabled() {
+      clearStartupInput()
+    } else if incoming !== target || SquirrelInstaller.currentInputSourceID() != startupSource {
+      finishStartupInput(commitRaw: true)
+    }
+  }
+
   private func finishStartupInput(commitRaw: Bool) {
     guard let target = startupClient else { return }
     let text = startupText
@@ -618,7 +652,11 @@ private extension SquirrelInputController {
   }
 
   private func replayStartupInput() {
-    guard let target = startupClient, !startupEvents.isEmpty, !IsSecureEventInputEnabled() else { return }
+    guard let target = startupClient, !startupEvents.isEmpty else { return }
+    guard !IsSecureEventInputEnabled() else { clearStartupInput(); return }
+    guard client === target, SquirrelInstaller.currentInputSourceID() == startupSource else {
+      finishStartupInput(commitRaw: true); return
+    }
     let events = startupEvents
     clearStartupInput()
     for event in events {

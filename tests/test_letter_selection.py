@@ -290,6 +290,23 @@ class LuaTests(unittest.TestCase):
         self.module.fini(self.env)
         self.assertTrue(self.ctx.options["_hide_candidate"])
 
+    def test_repeated_hidden_option_does_not_disable_space_selection(self):
+        self.ctx.set_option(self.ctx, "_hide_candidate", True)
+        self.ctx.set_property(self.ctx, "_letter_selection_reset", "new_focus")
+        self.assertEqual("editing", self.phase())
+        self.assertEqual(1, self.key("space"))
+        self.assertEqual("selecting", self.phase())
+        self.assertFalse(self.ctx.options["_hide_candidate"])
+        self.assertEqual("ni", self.ctx.input)
+
+    def test_hidden_selection_requires_reopening_before_confirmation(self):
+        self.key("space")
+        self.ctx.set_option(self.ctx, "_hide_candidate", True)
+        self.assertEqual(1, self.key("space"))
+        self.assertEqual("selecting", self.phase())
+        self.assertFalse(self.ctx.options["_hide_candidate"])
+        self.assertEqual("ni", self.ctx.input)
+
     def test_punctuation_shift_and_caps_exit_once(self):
         for name, mods in [(".", {}), ("Tab", {}), ("a", {"shift": True}), ("Caps_Lock", {})]:
             self.make()

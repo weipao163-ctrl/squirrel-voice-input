@@ -1,6 +1,6 @@
 # Squirrel Voice Input · 鼠须管语音增强输入法
 
-当前源码版本为 **0.2.01**。新安装默认开启 Apple 本地普通话识别，按住左键 0.3 秒开始。公开版朙月拼音支持整词拼写纠错，保留原首选，在有把握时补充最多两个带标记的候选。候选窗采用白底、蓝字、红色高亮和竖排九项布局。[验证记录](docs/VALIDATION.md)
+当前源码版本为 **0.2.02**。新安装默认开启 Apple 本地普通话识别，按住左键 0.3 秒开始。公开版朙月拼音支持整词拼写纠错，保留原首选，在有把握时补充最多两个带标记的候选。候选窗采用白底、蓝字、红色高亮和竖排九项布局。[验证记录](docs/VALIDATION.md)
 
 自0.1.43起采用受保护的系统目录安装，并提供独立的 Chrome 焦点兼容工具源码。2026-11-09 已用“Chrome 密码框 → 微信”现场对照定位 Chromium 156 未释放安全输入的上游缺陷；系统目录迁移本身不能解决这一缺陷，修复与验收状态见[本次报告](docs/2026-11-09_gray-input-chrome-regression.md)。
 
@@ -8,7 +8,7 @@
 macos系统下当前唯一一款支持字母选词的中文输入法
 基于 [Rime / Squirrel](https://github.com/rime/squirrel) 的 macOS 输入法扩展，让拼音输入、空格进入字母选词，以及按住热键说话在同一套输入法中协作。
 
-这是社区衍生项目，并非 Rime、阿里云或火山引擎的官方产品。当前源码版本为 **0.2.01**（2026-11-30），主程序运行要求 **macOS 13+**；已构建与使用验证的主要环境为 Apple Silicon。Git 代码区提供源码、开发文档、测试及公开默认资源；[Releases](https://github.com/weipao163-ctrl/squirrel-voice-input/releases) 提供可安装的 Apple Silicon 安装包。**源码和安装包均不包含个人词库或预置 API Key**。
+这是社区衍生项目，并非 Rime、阿里云或火山引擎的官方产品。当前源码版本为 **0.2.02**（2026-12-15），主程序运行要求 **macOS 13+**；已构建与使用验证的主要环境为 Apple Silicon。Git 代码区提供源码、开发文档、测试及公开默认资源；[Releases](https://github.com/weipao163-ctrl/squirrel-voice-input/releases) 提供可安装的 Apple Silicon 安装包。**源码和安装包均不包含个人词库或预置 API Key**。
 
 0.1.35 完成自有运行时代码复查，修复候选文字被格式模板误替换，以及豆包解码器处理带偏移数据切片时的崩溃边界；详见[源码审查报告](docs/2026-10-16_audit-source-report.md)。
 
@@ -34,9 +34,9 @@ macos系统下当前唯一一款支持字母选词的中文输入法
 
 ## 下载与安装
 
-0.2.01 安装包包含 Apple 本地普通话识别与设置页左键长按测试。
+0.2.02 修复首次按空格直接上屏和新窗口首字母偶发直出的问题，优化连续按键响应。自定义雾凇拼音可以按[使用说明](docs/USAGE.md)启用选词记忆。
 
-从 [v0.2.01 发布页](https://github.com/weipao163-ctrl/squirrel-voice-input/releases/tag/v0.2.01) 下载 `.pkg` 安装包及 SHA-256 校验文件，按照 [安装说明](docs/INSTALLATION.md) 安装。适用于 **Apple Silicon（M 系列）与 macOS 13+**；本次没有 Intel 安装包。
+从 [v0.2.02 发布页](https://github.com/weipao163-ctrl/squirrel-voice-input/releases/tag/v0.2.02) 下载 `.pkg` 安装包及 SHA-256 校验文件，按照 [安装说明](docs/INSTALLATION.md) 安装。适用于 **Apple Silicon（M 系列）与 macOS 13+**；本次没有 Intel 安装包。
 
 **首次安装需要手动允许：安装包未使用 Apple Developer ID 签名或公证，若 macOS 拦截，请在「系统设置 → 隐私与安全（性）」点击「仍要打开」并确认安装。** 不需要关闭系统安全保护。具体步骤见 [Apple 官方说明](https://support.apple.com/zh-cn/102445)。
 

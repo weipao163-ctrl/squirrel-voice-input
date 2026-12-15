@@ -417,6 +417,67 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
       check("new_controller_still_commits_after_old_controller_blur", !current.committed.isEmpty && current.fallback.isEmpty)
       controller.deactivateServer(current.proxy)
     }
+    // IMK can deliver a printable key before the matching activation callback.
+    // The callback must not commit that same editor's pending key as raw text.
+    do {
+      api.finalize()
+      let client = KeyboardProbeClient(), controller = newController(client)
+      _ = send(controller, client, "n")
+      controller.activateServer(client.proxy)
+      check("late_activation_keeps_first_marked_letter", client.committed.isEmpty &&
+            client.marked == "n" && client.fallback.isEmpty)
+      api.initialize(&traits)
+      for c in "ihao" { _ = send(controller, client, String(c)) }
+      _ = send(controller, client, " ", code: 49); _ = send(controller, client, "a")
+      check("late_activation_composes_whole_word_once", client.committed == "你好" && client.fallback.isEmpty)
+      controller.deactivateServer(client.proxy)
+    }
+    do {
+      let client = KeyboardProbeClient(), controller = newController(client)
+      controller.activateServer(client.proxy)
+      let first = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil,
+        characters: "n", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 45)!
+      let accepted = controller.handle(first, client: client.proxy)
+      check("empty_unmodified_string_uses_printable_event", accepted && client.marked == "n" && client.committed.isEmpty)
+      controller.deactivateServer(client.proxy)
+    }
+    do {
+      let old = KeyboardProbeClient(), current = KeyboardProbeClient()
+      let controller = newController(old)
+      controller.activateServer(old.proxy)
+      controller.activateServer(current.proxy)
+      _ = send(controller, current, "n")
+      controller.deactivateServer(old.proxy)
+      for c in "ihao" { _ = send(controller, current, String(c)) }
+      _ = send(controller, current, " ", code: 49); _ = send(controller, current, "a")
+      check("late_blur_from_previous_client_cannot_commit_first_letter",
+            old.committed.isEmpty && current.committed == "你好" && current.fallback.isEmpty)
+      controller.deactivateServer(current.proxy)
+    }
+    do {
+      api.finalize()
+      let old = KeyboardProbeClient(), current = KeyboardProbeClient()
+      let controller = newController(old)
+      _ = send(controller, old, "n")
+      api.initialize(&traits)
+      _ = send(controller, current, "h")
+      check("pending_prefix_cannot_cross_clients_before_activation",
+            old.committed == "n" && current.marked == "h" && current.committed.isEmpty)
+      controller.deactivateServer(current.proxy)
+    }
+    do {
+      api.finalize()
+      let client = KeyboardProbeClient(), controller = newController(client)
+      _ = send(controller, client, "n")
+      KeyboardProbeSecurity.secure = true
+      controller.activateServer(client.proxy)
+      KeyboardProbeSecurity.secure = false
+      api.initialize(&traits)
+      _ = send(controller, client, "h")
+      check("new_secure_activation_discards_deferred_key", client.committed.isEmpty && client.marked == "h")
+      controller.deactivateServer(client.proxy)
+    }
     // A real librime service unavailable at the first two keys. The production
     // controller, not a copied routing function, must retain and replay them.
     do {
@@ -616,6 +677,8 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
       controller.deactivateServer(client.proxy)
     }
 #endif
+    delegate.scheduleDictionaryWarmup()
+    pump(0.04)
     var coldTimes: [Double] = [], coldPasses = 0
     for _ in 0..<100 {
       autoreleasepool {

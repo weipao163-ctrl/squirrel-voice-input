@@ -363,6 +363,26 @@ def main():
             assert h.type("ni")["phase"] == "editing"
         case("runtime_off_restores_original_labels_and_visibility", runtime_off)
 
+        def hidden_window():
+            h.start()
+            h.type("ni")
+            # The display flag can be set again during editing or focus loss.
+            # It is not a request to turn off the two-stage selection processor.
+            r.set_option(h.sid, b"_hide_candidate", 1)
+            r.set_property(h.sid, b"_letter_selection_reset", b"focus")
+            r.clear_composition(h.sid)
+            for code in ("nihao", "ni", "shi"):
+                h.type(code)
+                _, opened = h.key("space")
+                assert opened["input"] == code and not opened["commit"], opened
+                assert opened["phase"] == "selecting" and opened["candidates"], opened
+                r.set_option(h.sid, b"_hide_candidate", 1)
+                _, again = h.key("space")
+                assert again["candidates"] and not again["commit"] and again["input"] == code, again
+                _, confirmed = h.key("space")
+                assert confirmed["commit"] == again["candidates"][0] and not confirmed["input"], confirmed
+        case("hidden_window_first_space_reopens_instead_of_committing", hidden_window)
+
         def independent_sessions():
             h.start()
             h.type("ni")
