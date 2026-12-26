@@ -205,7 +205,14 @@ static int run(const std::vector<std::string>& args) {
     if(keys.size()==1) { rows.push_back({"last_page_missing_item","N/A","page size 1 cannot have a nonempty partial page",{}}); ++skipped; }
     else test("last_page_missing_item",[&] { auto f=h.arm(); for(int i=0;i<30 && !f.last;++i) f=h.key(0xff56); need(f.last && !f.candidates.empty() && f.candidates.size()<keys.size(),"fixture has no partial last page"); auto input=f.input; auto missing=f.candidates.size(); auto result=h.key(keys[missing]); need(result.commit.empty() && result.input==input && result.page==f.page && result.phase=="selecting","missing letter selected or leaked");  });
     test("escape_retains_input",[&] { h.arm("nihao"); auto f=h.key(0xff1b); need(f.input=="nihao" && f.commit.empty() && f.phase=="editing" && f.hidden==hide,"Escape lost input or state"); });
-    test("backspace_exactly_once",[&] { h.arm("nihao"); auto f=h.key(0xff08); need(f.input=="niha" && f.commit.empty() && f.phase=="editing","BackSpace not exactly once"); });
+    test("backspace_exactly_once",[&] {
+      auto opened=h.arm("nihao");
+      auto editing=h.key(0xff08);
+      need(editing.input==opened.input && editing.commit.empty() && editing.phase=="editing" && editing.hidden==hide,
+           "BackSpace should resume editing without deleting");
+      auto deleted=h.key(0xff08);
+      need(deleted.input=="niha" && deleted.commit.empty() && deleted.phase=="editing","second BackSpace should delete one letter");
+    });
     test("digits_are_literal",[&] {
       for (bool armed : {false,true}) for (char digit='0';digit<='9';++digit) {
         h.start(); h.type("nihao"); if(armed) h.key(32);

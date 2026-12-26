@@ -399,13 +399,10 @@ function M.func(key, env)
   if key:shift() or repr == "Caps_Lock" or repr == "Shift_L" or repr == "Shift_R" then
     disarm(env); return NOOP
   end
-  if env.armed and repr == env.cancel then
+  -- Consume the exit key here so the editor only sees a subsequent BackSpace.
+  if env.armed and (repr == env.cancel or repr == env.backspace) then
     disarm(env)
     return accepted(env)
-  end
-  if env.armed and repr == env.backspace then
-    disarm(env)
-    return NOOP -- exactly one BackSpace through the original processors/editor
   end
   if env.armed and repr == env.confirm then
     ctx:confirm_current_selection()

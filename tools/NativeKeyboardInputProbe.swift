@@ -143,10 +143,10 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
       // CLI fixtures need the autorelease boundary provided by an app event loop.
       autoreleasepool { RunLoop.main.run(until: Date(timeIntervalSinceNow: duration)) }
     }
-    func event(_ text: String, code: UInt16 = 0, modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
+    func event(_ text: String, code: UInt16 = 0, modifiers: NSEvent.ModifierFlags = [], isRepeat: Bool = false) -> NSEvent {
       NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil,
-        characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)!
+        characters: text, charactersIgnoringModifiers: text, isARepeat: isRepeat, keyCode: code)!
     }
     func send(_ controller: SquirrelInputController, _ client: KeyboardProbeClient, _ text: String, code: UInt16 = 0) -> Bool {
       let accepted = controller.handle(event(text, code: code), client: client.proxy)
@@ -173,6 +173,24 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
       check("visible_panel_eventually_queries_caret", client.geometryQueries > before)
       _ = send(controller, client, "a")
       check("normal_letter_selection_still_commits", !client.committed.isEmpty && client.fallback.isEmpty)
+      controller.deactivateServer(client.proxy)
+    }
+    do {
+      let client = KeyboardProbeClient()
+      let controller = newController(client)
+      controller.activateServer(client.proxy)
+      for c in "ni" { _ = send(controller, client, String(c)) }
+      let before = client.marked
+      _ = send(controller, client, " ", code: 49)
+      let handled = send(controller, client, "\u{7f}", code: 51)
+      check("selection_backspace_preserves_pinyin", handled && !before.isEmpty &&
+        client.marked == before && client.committed.isEmpty)
+      let held = controller.handle(event("\u{7f}", code: 51, isRepeat: true), client: client.proxy)
+      check("held_exit_backspace_does_not_delete", held && client.marked == before && client.committed.isEmpty)
+      for c in "hao" { _ = send(controller, client, String(c)) }
+      _ = send(controller, client, " ", code: 49)
+      _ = send(controller, client, "a")
+      check("selection_backspace_allows_continuation", client.committed == "你好" && client.fallback.isEmpty)
       controller.deactivateServer(client.proxy)
     }
     do {

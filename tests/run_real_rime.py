@@ -236,13 +236,33 @@ def main():
             h.key("space")
             handled, state = h.key("Escape")
             assert handled and state["input"] == "nihao" and state["phase"] == "editing" and not state["commit"], state
-            h.key("space")
-            _, state = h.key("BackSpace")
-            assert state["input"] == "niha" and state["phase"] == "editing", state
+            _, opened = h.key("space")
+            assert opened["phase"] == "selecting", opened
+            handled, state = h.key("BackSpace")
+            assert handled and state["input"] == "nihao" and state["phase"] == "editing", state
+            assert not state["commit"] and r.get_option(h.sid, b"_hide_candidate"), state
+            handled, state = h.key("BackSpace")
+            assert handled and state["input"] == "niha" and state["phase"] == "editing" and not state["commit"], state
             # Editing Escape retains the scheme's original composition cancellation.
             _, state = h.key("Escape")
             assert not state["input"] and state["phase"] == "off", state
         case("escape_retains_input_and_backspace_exactly_once", cancel_backspace)
+
+        def resume_pinyin():
+            h.start()
+            h.type("ni")
+            h.key("space")
+            _, page = h.key("Page_Down")
+            assert page["phase"] == "selecting" and page["page"] == 1, page
+            handled, state = h.key("BackSpace")
+            assert handled and state["phase"] == "editing" and state["input"] == "ni" and not state["commit"], state
+            state = h.type("hao")  # h and a must be pinyin again, not selection keys
+            assert state["input"] == "nihao" and state["phase"] == "editing", state
+            _, opened = h.key("space")
+            assert opened["phase"] == "selecting" and not opened["commit"], opened
+            _, selected = h.key("space")
+            assert selected["commit"] == opened["candidates"][opened["highlighted"]], selected
+        case("backspace_after_paging_resumes_pinyin_then_reopens", resume_pinyin)
 
         def segmented():
             h.start()

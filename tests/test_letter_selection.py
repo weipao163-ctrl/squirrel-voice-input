@@ -172,11 +172,26 @@ class LuaTests(unittest.TestCase):
         self.assertEqual("ni", self.ctx.input)
         self.assertEqual(2, self.key("Escape"))
 
-    def test_backspace_passes_once_and_disarms(self):
+    def test_backspace_only_consumed_while_selecting(self):
+        self.make(input="zhongguo", caret=8)
         self.key("space")
-        self.assertEqual(2, self.key("BackSpace"))
+        self.assertEqual(1, self.key("BackSpace"))
         self.assertEqual("editing", self.phase())
-        self.assertEqual("ni", self.ctx.input)  # original editor performs the deletion
+        self.assertTrue(self.ctx.options["_hide_candidate"])
+        self.assertEqual(("zhongguo", 8), (self.ctx.input, self.ctx.caret_pos))
+        self.assertEqual(0, len(self.ctx.commits))
+        self.assertEqual("2", self.ctx.properties["_letter_selection_consumed"])
+        self.assertEqual(2, self.key("BackSpace"))  # pass the next press to the editor
+        self.assertEqual("2", self.ctx.properties["_letter_selection_consumed"])
+
+    def test_backspace_keeps_middle_caret_and_ignores_key_release(self):
+        self.make(input="nihao", caret=2)
+        self.key("space")
+        self.assertEqual(2, self.key("BackSpace", release=True))
+        self.assertEqual("selecting", self.phase())
+        self.assertEqual(1, self.key("BackSpace"))
+        self.assertEqual(("nihao", 2), (self.ctx.input, self.ctx.caret_pos))
+        self.assertEqual("editing", self.phase())
 
     def test_modified_letters_and_releases_passthrough(self):
         self.key("space")
