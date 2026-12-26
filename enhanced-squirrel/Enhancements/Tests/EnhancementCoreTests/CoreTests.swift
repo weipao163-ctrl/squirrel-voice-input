@@ -438,6 +438,60 @@ final class CoreTests:XCTestCase {
       XCTAssertNil(target.claim(identity:id,phase:.ready,complete:true,text:"结果",current:"a",selection:range,focused:true,marked:false))
     }
   }
+  func testEmailStartsOnlyWithAccountAndNeverConsumesStandaloneMention() {
+    var address = EmailInput()
+    for invalid in ["", ".alice", "alice.", "a..b", "ni hao", "中文", "a@b", "a/b", String(repeating:"a",count:65)] {
+      XCTAssertFalse(address.start(pending:invalid))
+      XCTAssertFalse(address.tracking)
+    }
+    for valid in ["alice", "user42", "a_b-2", "ab.cd+shop", String(repeating:"a",count:64)] {
+      XCTAssertTrue(address.start(pending:valid))
+      XCTAssertTrue(address.inDomain)
+      XCTAssertEqual(address.typeDomain(32),.finish)
+      XCTAssertFalse(address.tracking)
+    }
+  }
+
+  func testEmailHostDigitsAndMultipleDomainLabelsReturnToChinese() {
+    var address = EmailInput()
+    for _ in "123456" { address.recordInsertedAccountByte() }
+    XCTAssertTrue(address.start(pending:""))
+    for byte in "Qq-2.example.com.cn".utf8 { XCTAssertEqual(address.typeDomain(byte),.insert) }
+    XCTAssertEqual(address.typeDomain(32),.finish)
+    XCTAssertEqual(address.typeDomain(32),.normal)
+    XCTAssertFalse(address.start(pending:""))
+  }
+
+  func testEmailBackspaceRemovesHostCharactersOnceAndCanRetypeAt() {
+    var address = EmailInput()
+    address.recordInsertedAccountByte()
+    XCTAssertTrue(address.start(pending:""))
+    for byte in "qq.".utf8 { XCTAssertEqual(address.typeDomain(byte),.insert) }
+    for _ in 0..<3 { address.backspace(); XCTAssertTrue(address.inDomain) }
+    address.backspace()
+    XCTAssertFalse(address.inDomain)
+    XCTAssertTrue(address.start(pending:""))
+    address.backspace()
+    address.backspace()
+    XCTAssertFalse(address.tracking)
+    XCTAssertFalse(address.start(pending:""))
+  }
+
+  func testEmailBoundariesReleasePunctuationAndLimitDomain() {
+    var address = EmailInput()
+    for byte in ",;:/!?".utf8 {
+      XCTAssertTrue(address.start(pending:"nick"))
+      XCTAssertEqual(address.typeDomain(byte),.normal)
+      XCTAssertFalse(address.tracking)
+    }
+    XCTAssertTrue(address.start(pending:"nick"))
+    XCTAssertEqual(address.typeDomain(13),.finish)
+    XCTAssertTrue(address.start(pending:"nick"))
+    for _ in 0..<253 { XCTAssertEqual(address.typeDomain(97),.insert) }
+    XCTAssertEqual(address.typeDomain(97),.normal)
+    XCTAssertFalse(address.tracking)
+  }
+
   func testLetterSettingsWaitForIdleAndVoiceSaveDoesNotDisarm() throws {
     var boundary=LetterSettingsBoundary(); var old=LetterProfile(); old.enabled=true
     XCTAssertNotNil(boundary.offer(schema:"test",profile:old,revision:1,composing:false))
@@ -787,6 +841,57 @@ final class CoreTests:XCTestCase {
     XCTAssertTrue(draft.accept(id,phase:.cancelled,text:"ignored",complete:true)); XCTAssertTrue(draft.text.isEmpty); XCTAssertFalse(draft.canCopy)
     XCTAssertFalse(draft.accept(id,phase:.ready,text:"late",complete:true)); draft.clear(); XCTAssertNil(draft.identity)
     XCTAssertFalse(draft.accept(id,phase:.review,text:"late",complete:true)); XCTAssertTrue(draft.text.isEmpty)
+  }
+  func testVoiceDraftSurvivesCancelledOrEmptyReplacementWithoutCrossingIdentity() {
+    let original=VoiceIdentity(generation:101)
+    var draft=VoiceDraftStore()
+    draft.begin(original)
+    XCTAssertTrue(draft.accept(original,phase:.review,text:"原草稿 😀",complete:true))
+    for phase:VoicePhase in [.cancelled,.failed,.review,.ready] {
+      let next=VoiceIdentity(generation:101)
+      XCTAssertTrue(draft.begin(next))
+      XCTAssertNil(draft.recoverable)
+      XCTAssertTrue(draft.accept(next,phase:.recording,text:"本次临时内容",complete:false))
+      XCTAssertNil(draft.recoverable)
+      let text = phase == .cancelled ? "取消的文字" : (phase == .failed ? "" : " \n ")
+      XCTAssertTrue(draft.accept(next,phase:phase,text:text,complete:false))
+      XCTAssertEqual(draft.identity,next)
+      XCTAssertTrue(draft.text.isEmpty)
+      XCTAssertFalse(draft.complete)
+      XCTAssertTrue(draft.canCopy)
+      XCTAssertEqual(draft.recoverable?.identity,original)
+      XCTAssertEqual(draft.recoverable?.text,"原草稿 😀")
+      XCTAssertEqual(draft.recoverable?.complete,true)
+      XCTAssertFalse(draft.accept(next,phase:.ready,text:"迟到",complete:true))
+      XCTAssertFalse(draft.accept(original,phase:.ready,text:"过期",complete:true))
+    }
+  }
+  func testVoiceDraftOnlyKeepsLatestUsableResultAndPreservesQuality() {
+    var draft=VoiceDraftStore()
+    let a=VoiceIdentity(generation:5),b=VoiceIdentity(generation:6),c=VoiceIdentity(generation:7)
+    draft.begin(a); draft.accept(a,phase:.review,text:"原文",complete:true)
+    draft.begin(b); draft.accept(b,phase:.failed,text:"部分结果 ",complete:false)
+    draft.begin(c); draft.accept(c,phase:.cancelled,text:"",complete:false)
+    XCTAssertEqual(draft.recoverable?.identity,b)
+    XCTAssertEqual(draft.recoverable?.text,"部分结果 ")
+    XCTAssertEqual(draft.recoverable?.complete,false)
+    draft.discard()
+    XCTAssertNil(draft.recoverable)
+    XCTAssertFalse(draft.canCopy)
+  }
+  func testVoiceDraftDiscardOrClearWhilePendingNeverRevivesPreviousResult() {
+    for discard in [true,false] {
+      var draft=VoiceDraftStore()
+      let a=VoiceIdentity(generation:5),b=VoiceIdentity(generation:6),c=VoiceIdentity(generation:7)
+      draft.begin(a); draft.accept(a,phase:.review,text:"原文",complete:true)
+      draft.begin(b); draft.accept(b,phase:.recording,text:"新片段",complete:false)
+      if discard { draft.discard() } else { draft.clear() }
+      draft.accept(b,phase:.ready,text:"迟到",complete:true)
+      XCTAssertNil(draft.recoverable)
+      XCTAssertFalse(draft.begin(c))
+      draft.accept(c,phase:.failed,text:"",complete:false)
+      XCTAssertNil(draft.recoverable)
+    }
   }
   func testVoiceDraftExactPunctuationUnicodeAndTerminalQualityArePreserved() {
     let id=VoiceIdentity(generation:21); var draft=VoiceDraftStore(); draft.begin(id)

@@ -73,6 +73,9 @@ final class CandidatePositionRecovery {
     invalidate()
     invalidated?()
   }
+#if CANDIDATE_RECOVERY_PROBE
+  func simulateTargetChange() { targetChanged() }
+#endif
   private func stopMonitoring() {
     if let monitor { NSEvent.removeMonitor(monitor) }; monitor = nil
     notices.forEach { $0.0.removeObserver($0.1) }; notices.removeAll()

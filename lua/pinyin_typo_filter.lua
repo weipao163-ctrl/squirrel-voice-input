@@ -165,7 +165,9 @@ local function suggestions(raw, first, env)
         local ph = g:to_phrase()
         if g._end == #query and g.type == 'phrase' and ph and ph.entry.remaining_code_length == 0
           and table.concat(env.decoder:decode(ph.code),' ') == code then
-          spelling_entry = ph.entry
+          -- ph.entry borrows this temporary query's candidate. Own a copy
+          -- before a later query or Lua GC can release the original phrase.
+          spelling_entry = DictEntry(ph.entry)
           if bonus ~= reversal_penalty or spelling_entry.weight >= familiar_reversal_weight then
             offer(ph.text, code, spelling_entry.weight + bonus, spelling_entry)
           end

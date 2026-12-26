@@ -5,6 +5,7 @@ import hashlib
 import json
 import plistlib
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -16,7 +17,15 @@ def main():
     parser.add_argument('--baseline', action='store_true')
     parser.add_argument('--label', help='Separate evidence filename for a controlled performance comparison')
     parser.add_argument('--controller-source', type=Path, help='Preserved production controller for a baseline comparison')
+    parser.add_argument('--public-email-app', type=Path,
+                        help='Run only email checks with the unpacked public app runtime and default Luna Pinyin')
     args = parser.parse_args()
+    public = args.public_email_app.resolve(strict=True) if args.public_email_app else None
+    if public:
+        shared = public / 'Contents/SharedSupport'
+        if ('Input Methods' in public.parts or not (shared / 'squirrel_public_pinyin.dict.yaml').is_file()
+                or not (shared / 'lua/letter_selection.lua').is_file()):
+            parser.error('use an unpacked public build, not an installed input method')
     if args.label and (not args.label.replace('-', '').replace('_', '').isalnum()):
         parser.error('label must contain only letters, digits, hyphens or underscores')
     project = ROOT / 'enhanced-squirrel'
@@ -40,6 +49,9 @@ def main():
                      for p in (bins / (module + '.build')).glob('*.swift.o'))
     assert objects
     runtime = build / 'CLT/SquirrelEnhancedDev.app/Contents/Frameworks'
+    if public:
+        recovery_defines += ['-D', 'PUBLIC_EMAIL_PROBE']
+        runtime = public / 'Contents/Frameworks'
     app = work / 'KeyboardInputProbe.app'
     binary = app / 'Contents/MacOS/NativeKeyboardInputProbe'
     binary.parent.mkdir(parents=True)
@@ -68,21 +80,37 @@ def main():
                '-o', str(binary)]
     if not args.baseline:
         command.insert(2, '-O')
-    name = args.label or ('macos-keyboard-input-baseline' if args.baseline else 'macos-keyboard-input')
+    default_name = 'macos-public-email' if public else 'macos-keyboard-input'
+    name = args.label or (default_name + '-baseline' if args.baseline else default_name)
     evidence = ROOT / 'evidence'
     evidence.mkdir(exist_ok=True)
     compile = subprocess.run(command, capture_output=True, text=True, timeout=120)
     (evidence / (name + '.compile.txt')).write_text(compile.stdout + compile.stderr)
     if compile.returncode:
         print(compile.stderr[-6000:]); return compile.returncode
-    run = subprocess.run([str(binary), str(work / 'fixture'), str(project / 'resources/LetterProbe'),
-                          str(ROOT / 'lua/letter_selection.lua'), str(runtime / 'rime-plugins/librime-lua.dylib')],
-                         capture_output=True, text=True, timeout=60)
-    (evidence / (name + '.console.txt')).write_text(run.stdout + run.stderr)
+    with tempfile.TemporaryDirectory(prefix='keyboard-public-', dir=work) as temp:
+        resource = project / 'resources/LetterProbe'
+        lua = ROOT / 'lua/letter_selection.lua'
+        if public:
+            # Never deploy into the app or the user's active Rime directories.
+            resource = shutil.copytree(shared, Path(temp) / 'shared')
+            lua = resource / 'lua/letter_selection.lua'
+        run = subprocess.run([str(binary), str(work / 'fixture'), str(resource), str(lua),
+                              str(runtime / 'rime-plugins/librime-lua.dylib')],
+                             capture_output=True, text=True, timeout=120 if public else 60)
+    if not public:
+        (evidence / (name + '.console.txt')).write_text(run.stdout + run.stderr)
     marker = 'KEYBOARD_PROBE_REPORT='
     if marker not in run.stdout:
-        print((run.stdout + run.stderr)[-5000:]); return run.returncode or 1
+        print('Public email probe exited without a report' if public else (run.stdout + run.stderr)[-5000:])
+        return run.returncode or 1
     report = json.loads(run.stdout.split(marker)[-1].strip())
+    if public:
+        assert report['metrics']['default_schema'] == 'luna_pinyin' and report['checks']
+        report['public_app_version'] = plistlib.loads((public / 'Contents/Info.plist').read_bytes())['CFBundleVersion']
+        report['public_sha256'] = {str(p.relative_to(public)): hashlib.sha256(p.read_bytes()).hexdigest()
+                                   for p in (runtime / 'librime.1.dylib', runtime / 'rime-plugins/librime-lua.dylib',
+                                             shared / 'luna_pinyin.schema.yaml', shared / 'lua/letter_selection.lua')}
     report.update(utc=datetime.now(timezone.utc).isoformat(), exit_code=run.returncode,
                   optimization='default' if args.baseline else '-O', compile_command=command,
                   work=str(work), source_sha256={str(p.relative_to(ROOT)) if p.is_relative_to(ROOT) else 'external-controller-baseline': hashlib.sha256(p.read_bytes()).hexdigest()

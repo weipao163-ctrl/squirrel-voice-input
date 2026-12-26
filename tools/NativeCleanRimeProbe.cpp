@@ -1,6 +1,7 @@
 // Verify the package's real default dictionaries in a NEW disposable data dir.
 // No input-source registration, installed Rime data, audio, credentials or network.
 #include "rime_api.h"
+#include <algorithm>
 #include <dlfcn.h>
 #include <filesystem>
 #include <iostream>
@@ -10,6 +11,60 @@
 #include <vector>
 namespace fs=std::filesystem;
 static void need(bool ok,const char* message) { if(!ok) throw std::runtime_error(message); }
+
+// Seed an ordinary Rime history in which recency outweighs total frequency.
+// Reading the actual menu catches a missing Lua resource or the wrong filter order.
+static void verifySelectionRank(RimeApi* api, RimeSessionId& sid, const std::string& keys) {
+  auto menu = [&](const std::string& code) {
+    api->clear_composition(sid);
+    for(char ch:code) need(api->process_key(sid,ch,0),"ranking input rejected");
+    need(api->process_key(sid,' ',0),"ranking menu rejected");
+    RimeContext ctx{}; RIME_STRUCT_INIT(RimeContext,ctx);
+    need(api->get_context(sid,&ctx),"ranking context missing");
+    std::vector<std::string> result;
+    for(int i=0;i<ctx.menu.num_candidates;++i) result.emplace_back(ctx.menu.candidates[i].text);
+    api->free_context(&ctx);
+    need(!result.empty() && result.size()<=keys.size(),"ranking menu invalid");
+    return result;
+  };
+  auto pick = [&](const std::string& code, const std::string& text) {
+    auto candidates=menu(code);
+    auto it=std::find(candidates.begin(),candidates.end(),text);
+    need(it!=candidates.end(),"ranking fixture candidate missing");
+    need(api->process_key(sid,keys[it-candidates.begin()],0),"ranking selection rejected");
+    RimeCommit result{}; RIME_STRUCT_INIT(RimeCommit,result);
+    need(api->get_commit(sid,&result),"ranking selection did not commit");
+    bool matched=result.text && result.text==text;
+    api->free_commit(&result);
+    need(matched,"ranking changed committed text");
+  };
+  for(int i=0;i<35;++i) pick("shi","是");
+  for(int i=0;i<100;++i) pick("nihao","你好");
+  for(int i=0;i<24;++i) pick("shi","时");
+  pick("nihao","你好");
+  need(menu("shi").front()=="时","ranking conflict not established");
+  pick("shi","是");
+  need(menu("shi").front()=="是","explicit homophone choice was not promoted");
+  api->clear_composition(sid);
+  api->destroy_session(sid);
+  sid=api->create_session();
+  need(sid && api->select_schema(sid,"luna_pinyin"),"cannot reopen ranked session");
+  api->set_option(sid,"ascii_mode",false);
+  api->set_option(sid,"zh_hant",false);
+  api->set_option(sid,"zh_hans",true);
+  need(menu("shi").front()=="是","ranking lost after reopening");
+  for(const char* option:{"incognito_mode","disable_user_dict","durable_learning_disabled"}) {
+    api->clear_composition(sid);
+    api->set_option(sid,option,true);
+    pick("shi","事");
+    api->set_option(sid,option,false);
+    need(menu("shi").front()=="是","disabled ranking changed the saved preference");
+  }
+  pick("shi","时");
+  need(menu("shi").front()=="时","reversing the homophone choice failed");
+  api->clear_composition(sid);
+}
+
 int main(int argc,char** argv) {
   RimeApi* api=nullptr; RimeSessionId sid=0;
   try {
@@ -142,8 +197,9 @@ int main(int argc,char** argv) {
     need(api->get_commit(sid,&mixed),"mixed literal not committed");
     std::string literal=mixed.text ? mixed.text : "";api->free_commit(&mixed);
     need(literal=="lovewin2k","mixed digits chose a Chinese candidate");
+    verifySelectionRank(api,sid,selectionKeys);
     api->destroy_session(sid);sid=0;api->finalize();api=nullptr;
-    std::cout<<"{\"status\":\"PASS\",\"public_typo_commits\":3,\"enabled_schemas\":"<<count<<",\"all_enabled_schema_sources_and_selection_verified\":true,\"all_enabled_schemas_have_real_candidates\":true,\"quick5_real_candidates\":true,\"default_letter_selection_verified\":true,\"default_letter_selection_no_manual_deployment\":true,\"saved_opt_out_restores_normal_space\":true,\"mixed_digit_literal_verified\":true,\"empty_user_directory\":true,\"bundled_default_schema\":\"luna_pinyin\",\"simplified_fixture_output\":\""<<output<<"\",\"microphone_used\":false,\"cloud_calls\":0,\"input_source_registered\":false}\n";
+    std::cout<<"{\"status\":\"PASS\",\"public_selection_rank_verified\":true,\"public_typo_commits\":3,\"enabled_schemas\":"<<count<<",\"all_enabled_schema_sources_and_selection_verified\":true,\"all_enabled_schemas_have_real_candidates\":true,\"quick5_real_candidates\":true,\"default_letter_selection_verified\":true,\"default_letter_selection_no_manual_deployment\":true,\"saved_opt_out_restores_normal_space\":true,\"mixed_digit_literal_verified\":true,\"empty_user_directory\":true,\"bundled_default_schema\":\"luna_pinyin\",\"simplified_fixture_output\":\""<<output<<"\",\"microphone_used\":false,\"cloud_calls\":0,\"input_source_registered\":false}\n";
     return 0;
   } catch(const std::exception& error) {
     if(api) { if(sid) api->destroy_session(sid);api->finalize(); }

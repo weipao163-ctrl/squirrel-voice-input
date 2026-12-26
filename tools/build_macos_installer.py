@@ -125,6 +125,7 @@ def main():
     clean_probe=json.loads(clean_result['stdout'])
     assert clean_probe['status']=='PASS' and clean_probe['enabled_schemas']==6
     assert clean_probe['default_letter_selection_verified']
+    assert clean_probe['public_selection_rank_verified']
     assert clean_probe['default_letter_selection_no_manual_deployment']
     assert clean_probe['all_enabled_schema_sources_and_selection_verified']
     assert clean_probe['all_enabled_schemas_have_real_candidates']

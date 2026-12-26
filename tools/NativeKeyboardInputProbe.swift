@@ -2,6 +2,7 @@ import AppKit
 import InputMethodKit
 import EnhancementCore
 import EnhancementIPC
+import EnhancementUI
 import Carbon
 
 // These clients are local objects with no connection to a real text field.
@@ -44,6 +45,10 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
   var queryDelay: TimeInterval = 0
   var bundleQueryDelay: TimeInterval = 0
   var bundle = "org.rime.KeyboardProbeClient"
+  var fieldIdentifier = "keyboard-probe-client"
+  var markLocation = 0
+  var markQueries = 0, identityQueries = 0, textQueries: [NSRange] = []
+  var markReadable = true, returnsWrongRange = false
   var onGeometry: (() -> Void)?
   var geometryAvailable = true
   var fallbackRect: NSRect = .zero
@@ -54,7 +59,10 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
   func insertText(_ string: Any!, replacementRange: NSRange) { committed += text(string); marked = "" }
   func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) { marked = text(string) }
   func selectedRange() -> NSRange { rangeQueries += 1; return NSRange(location: 0, length: 0) }
-  func markedRange() -> NSRange { NSRange(location: 0, length: marked.utf16.count) }
+  func markedRange() -> NSRange {
+    markQueries += 1
+    return NSRange(location: markLocation, length: marked.utf16.count)
+  }
   func attributedSubstring(from range: NSRange) -> NSAttributedString! { nil }
   func length() -> Int { committed.utf16.count }
   func characterIndex(for point: NSPoint, tracking: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>!) -> Int { 0 }
@@ -77,8 +85,13 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
   }
   func windowLevel() -> CGWindowLevel { 0 }
   func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool { false }
-  func uniqueClientIdentifierString() -> String! { "keyboard-probe-client" }
-  func string(from range: NSRange, actualRange: NSRangePointer!) -> String! { nil }
+  func uniqueClientIdentifierString() -> String! { identityQueries += 1; return fieldIdentifier }
+  func string(from range: NSRange, actualRange: NSRangePointer!) -> String! {
+    textQueries.append(range)
+    guard markReadable, range == NSRange(location: markLocation, length: marked.utf16.count) else { return nil }
+    actualRange?.pointee = returnsWrongRange ? NSRange(location: 4, length: range.length) : range
+    return marked
+  }
   func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer!) -> NSRect {
     actualRange?.pointee = range
     return fallbackRect
@@ -92,6 +105,14 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
     let resource = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
     let files = FileManager.default, api = rime_get_api_stdbool().pointee
     guard dlopen(CommandLine.arguments[4], RTLD_NOW | RTLD_GLOBAL) != nil else { fatalError("Lua plugin load failed") }
+#if PUBLIC_EMAIL_PROBE
+    // The runner supplies a temporary copy of the public app's SharedSupport.
+    let shared = resource, user = SquirrelApp.userDir
+    guard !files.fileExists(atPath: user.path),
+          files.fileExists(atPath: shared.appendingPathComponent("squirrel_public_pinyin.dict.yaml").path),
+          files.changeCurrentDirectoryPath(shared.path) else { fatalError("Invalid public fixture") }
+    for dir in [user, SquirrelApp.logDir] { try files.createDirectory(at: dir, withIntermediateDirectories: true) }
+#else
     let shared = root.appendingPathComponent("shared"), user = SquirrelApp.userDir
     for dir in [shared, user, SquirrelApp.logDir] { try files.createDirectory(at: dir, withIntermediateDirectories: true) }
     for name in ["letter_fixture.schema.yaml", "letter_fixture.dict.yaml"] {
@@ -103,6 +124,7 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
     try "config_version: '1'\nschema_list:\n  - schema: letter_fixture\n".write(to: shared.appendingPathComponent("default.yaml"), atomically: true, encoding: .utf8)
     try "patch:\n  engine/processors/@before 0: lua_processor@*letter_selection\n  menu/page_size: 9\n  letter_selection/keys: asdfghjkl\n".write(to: user.appendingPathComponent("letter_fixture.custom.yaml"), atomically: true, encoding: .utf8)
     try "config_version: '1'\nstyle:\n  inline_preedit: true\n  inline_candidate: false\nshow_notifications_when: never\n".write(to: shared.appendingPathComponent("squirrel.yaml"), atomically: true, encoding: .utf8)
+#endif
     var traits = RimeTraits.rimeStructInit()
     traits.setCString(shared.path, to: \.shared_data_dir); traits.setCString(user.path, to: \.user_data_dir)
     traits.setCString(SquirrelApp.logDir.path, to: \.log_dir); traits.setCString("rime.keyboard_probe", to: \.app_name)
@@ -110,15 +132,33 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
     let modules = UnsafeMutablePointer<UnsafePointer<CChar>?>.allocate(capacity: 4)
     for (index, name) in ["default", "lua", "deployer"].enumerated() { modules[index] = UnsafePointer(strdup(name)) }
     modules[3] = nil; traits.modules = modules
-    api.setup(&traits); api.initialize(&traits); api.deployer_initialize(&traits)
+    api.setup(&traits); api.initialize(&traits)
+#if PUBLIC_EMAIL_PROBE
+    guard api.start_maintenance(true) else { fatalError("Public deployment failed") }
+    api.join_maintenance_thread()
+    let firstSession = api.create_session()
+    var schema = [CChar](repeating: 0, count: 128)
+    guard api.deploy_config_file("squirrel.yaml", "config_version"), firstSession != 0,
+          api.get_current_schema(firstSession, &schema, 128), String(cString: schema) == "luna_pinyin",
+          !files.fileExists(atPath: user.appendingPathComponent("luna_pinyin.custom.yaml").path),
+          !files.fileExists(atPath: user.appendingPathComponent("lua/letter_selection.lua").path)
+    else { fatalError("Clean bundled Luna Pinyin required") }
+    _ = api.destroy_session(firstSession)
+#else
+    api.deployer_initialize(&traits)
     guard api.deploy_config_file("default.yaml", "config_version"), api.deploy_config_file("squirrel.yaml", "config_version"),
           api.deploy_schema(user.appendingPathComponent("letter_fixture.schema.yaml").path) else { fatalError("Fixture deployment failed") }
+#endif
     defer { api.finalize() }
     let app = NSApplication.shared, delegate = SquirrelApplicationDelegate()
     app.delegate = delegate; app.setActivationPolicy(.accessory)
     delegate.panel = SquirrelPanel(position: .zero); delegate.loadSettings()
+#if PUBLIC_EMAIL_PROBE
+    precondition(EnhancementBridge.shared.settings.letters["luna_pinyin"]?.enabled == true)
+#else
     EnhancementBridge.shared.settings.letters["letter_fixture"] = LetterProfile()
     EnhancementBridge.shared.settings.letters["letter_fixture"]?.enabled = true
+#endif
     let server = IMKServer(name: "KeyboardProbe-" + UUID().uuidString,
       bundleIdentifier: Bundle.main.bundleIdentifier)
     func newController(_ client: KeyboardProbeClient) -> SquirrelInputController {
@@ -153,6 +193,7 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
       if !accepted { client.fallback += text }
       return accepted
     }
+#if !PUBLIC_EMAIL_PROBE
     do {
       let client = KeyboardProbeClient()
       let controller = newController(client)
@@ -473,6 +514,104 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
             old.committed.isEmpty && current.committed == "你好" && current.fallback.isEmpty)
       controller.deactivateServer(current.proxy)
     }
+    // Reuse the same controller and application. The new key may be delivered
+    // before either activation or blur, even with a live Rime composition.
+    for order in ["key-activate-blur", "key-blur-activate", "activate-key-blur", "key-commit-blur"] {
+      for prefix in ["", "shi"] {
+        let old = KeyboardProbeClient(), current = KeyboardProbeClient()
+        let controller = newController(old)
+        controller.activateServer(old.proxy)
+        for c in prefix { _ = send(controller, old, String(c)) }
+        if order == "activate-key-blur" { controller.activateServer(current.proxy) }
+        _ = send(controller, current, "n")
+        if order == "key-activate-blur" { controller.activateServer(current.proxy) }
+        if order == "key-commit-blur" { controller.commitComposition(old.proxy) }
+        controller.deactivateServer(old.proxy)
+        if order == "key-blur-activate" { controller.activateServer(current.proxy) }
+        let name = order + (prefix.isEmpty ? "_blank" : "_composing")
+        check("handoff_keeps_first_letter_in_new_client_\(name)",
+              old.committed == prefix && old.marked.isEmpty && current.marked == "n" && current.committed.isEmpty)
+        for c in "ihao" { _ = send(controller, current, String(c)) }
+        _ = send(controller, current, " ", code: 49); _ = send(controller, current, "a")
+        check("handoff_commits_only_to_current_client_\(name)", old.committed == prefix &&
+              current.committed == "你好" && current.marked.isEmpty && current.fallback.isEmpty)
+        controller.deactivateServer(current.proxy)
+      }
+    }
+    do {
+      let a = KeyboardProbeClient(), b = KeyboardProbeClient(), c = KeyboardProbeClient()
+      let controller = newController(a)
+      controller.activateServer(a.proxy)
+      _ = send(controller, b, "n")
+      controller.activateServer(b.proxy)
+      _ = send(controller, c, "h")
+      controller.activateServer(c.proxy)
+      controller.deactivateServer(a.proxy)
+      controller.commitComposition(b.proxy)
+      for letter in "ao" { _ = send(controller, c, String(letter)) }
+      _ = send(controller, c, " ", code: 49); _ = send(controller, c, "a")
+      check("two_late_editors_cannot_reclaim_text", a.committed.isEmpty && b.committed == "n" &&
+            c.committed == "好" && c.fallback.isEmpty)
+      controller.deactivateServer(c.proxy)
+    }
+    for difference in ["identifier", "location", "unavailable"] {
+      let old = KeyboardProbeClient(), current = KeyboardProbeClient()
+      let controller = newController(old)
+      controller.activateServer(old.proxy)
+      for letter in "shi" { _ = send(controller, old, String(letter)) }
+      current.marked = "hao"
+      if difference == "identifier" { current.fieldIdentifier = "another-editor" }
+      if difference == "location" { current.markLocation = 5 }
+      if difference == "unavailable" { old.fieldIdentifier = ""; current.fieldIdentifier = "" }
+      _ = send(controller, current, "n")
+      controller.activateServer(current.proxy)
+      controller.deactivateServer(old.proxy)
+      check("equal_length_marks_do_not_join_\(difference)", current.marked == "n" && current.committed.isEmpty &&
+            old.committed == (difference == "unavailable" ? "" : "shi"))
+      controller.deactivateServer(current.proxy)
+    }
+    do {
+      let old = KeyboardProbeClient(), middle = KeyboardProbeClient(), current = KeyboardProbeClient()
+      let controller = newController(old)
+      controller.activateServer(old.proxy)
+      for letter in "shi" { _ = send(controller, old, String(letter)) }
+      check("stable_editor_typing_needs_no_additional_host_queries",
+            old.markQueries == 0 && old.identityQueries == 0 && old.textQueries.isEmpty)
+      middle.marked = "hao"
+      _ = send(controller, middle, "n")
+      current.marked = "a"
+      _ = send(controller, current, "h")
+      controller.activateServer(current.proxy)
+      controller.deactivateServer(old.proxy)
+      controller.deactivateServer(middle.proxy)
+      check("three_equal_ranges_do_not_merge_different_compositions", current.marked == "h" &&
+            current.committed.isEmpty && old.committed == "shi" && middle.committed == "n")
+      controller.deactivateServer(current.proxy)
+    }
+    for change in ["removed", "location", "identifier", "secure", "expired", "same-length", "unreadable", "invalid-range"] {
+      let old = KeyboardProbeClient(), current = KeyboardProbeClient()
+      let controller = newController(old)
+      controller.activateServer(old.proxy)
+      for letter in "shi" { _ = send(controller, old, String(letter)) }
+      _ = send(controller, current, "n")
+      check("no_proactive_insertion_during_\(change)_handoff", old.committed.isEmpty && current.marked == "n")
+      if change == "removed" { old.marked = "" }
+      if change == "location" { old.markLocation = 12 }
+      if change == "identifier" { old.fieldIdentifier = "different-field" }
+      if change == "expired" { pump(1.05) }
+      if change == "same-length" { old.marked = "hao" }
+      if change == "unreadable" { old.markReadable = false }
+      if change == "invalid-range" { old.returnsWrongRange = true }
+      KeyboardProbeSecurity.secure = change == "secure"
+      controller.commitComposition(old.proxy)
+      KeyboardProbeSecurity.secure = false
+      controller.deactivateServer(old.proxy)
+      check("changed_retired_editor_rejects_commit_\(change)", old.committed.isEmpty && current.marked == "n")
+      let probeMark = ["same-length", "unreadable", "invalid-range"].contains(change)
+      check("retired_editor_checks_only_owned_range_\(change)",
+            old.textQueries == (probeMark ? [NSRange(location: 0, length: 3)] : []))
+      controller.deactivateServer(current.proxy)
+    }
     do {
       api.finalize()
       let old = KeyboardProbeClient(), current = KeyboardProbeClient()
@@ -483,6 +622,32 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
       check("pending_prefix_cannot_cross_clients_before_activation",
             old.committed == "n" && current.marked == "h" && current.committed.isEmpty)
       controller.deactivateServer(current.proxy)
+    }
+    for change in ["identifier", "same-length", "removed"] {
+      api.finalize()
+      let old = KeyboardProbeClient(), current = KeyboardProbeClient()
+      let controller = newController(old)
+      _ = send(controller, old, "n")
+      if change == "identifier" { old.fieldIdentifier = "other" }
+      if change == "same-length" { old.marked = "h" }
+      if change == "removed" { old.marked = "" }
+      api.initialize(&traits)
+      _ = send(controller, current, "i")
+      controller.deactivateServer(old.proxy)
+      check("pending_prefix_cannot_replace_changed_editor_\(change)",
+            old.committed.isEmpty && current.marked == "i" && current.committed.isEmpty)
+      controller.deactivateServer(current.proxy)
+    }
+    do {
+      api.finalize()
+      let client = KeyboardProbeClient(), controller = newController(client)
+      _ = send(controller, client, "n")
+      _ = controller.handle(event("i"), client: KeyboardProbeWrapClient(client))
+      api.initialize(&traits)
+      for c in "hao" { _ = send(controller, client, String(c)) }
+      _ = send(controller, client, " ", code:49); _ = send(controller, client, "a")
+      check("pending_prefix_preserved_across_proxy_rotation", client.committed == "你好" && client.fallback.isEmpty)
+      controller.deactivateServer(client.proxy)
     }
     do {
       api.finalize()
@@ -524,7 +689,224 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
       check("long_literal_commits_exactly_once", client.committed == literal && client.marked.isEmpty)
       controller.deactivateServer(client.proxy)
     }
+#endif
+    // Preserve the order of host-inserted digits and IMK commits. The regular
+    // send() helper records pass-through keys separately and cannot catch a
+    // duplicated account, misplaced delimiter or swallowed first character.
+    func typeAddressKeys(_ text: String, into client: KeyboardProbeClient,
+                         using controller: SquirrelInputController, keypad: Bool = false, rightShift: Bool = false) {
+      let digits: [UInt16] = keypad ? [82,83,84,85,86,87,88,89,91,92] : [29,18,19,20,21,23,22,26,28,25]
+      let keys: [Character: UInt16] = ["@": 19, ".": 47, ",": 43, "-": 27, " ": 49, "\u{7f}": 51,
+        "b": 11, "d": 2, "f": 3, "h": 4, "w": 13, ";": 41, "\r": 36,
+        "a": 0, "s": 1, "x": 7, "c": 8, "q": 12, "e": 14, "r": 15, "t": 17, "g": 5,
+        "o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "n": 45, "m": 46]
+      for char in text {
+        let value = String(char), shifted = char == "@" || char.isUppercase, digit = char.wholeNumberValue
+        let base = value.lowercased()
+        let code = digit.map { digits[$0] } ?? keys[Character(base)]!
+        let modifiers: NSEvent.ModifierFlags = shifted ? .shift : (keypad && digit != nil ? .numericPad : [])
+        @discardableResult func deliver(_ type: NSEvent.EventType, _ flags: NSEvent.ModifierFlags) -> Bool {
+          let change = type == .flagsChanged
+          let key = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil,
+            characters: change ? "" : value, charactersIgnoringModifiers: change ? "" : (char == "@" ? "2" : base),
+            isARepeat: false, keyCode: change ? (rightShift ? 60 : 56) : code)!
+          return controller.handle(key, client: client.proxy)
+        }
+        if shifted { deliver(.flagsChanged, .shift) }
+        if !deliver(.keyDown, modifiers) {
+          if char == "\u{7f}" {
+            if !client.committed.isEmpty { client.committed.removeLast() }
+          } else { client.committed.append(char) }
+        }
+        deliver(.keyUp, modifiers)
+        if shifted { deliver(.flagsChanged, []) }
+      }
+    }
+    for (name, address) in [("numeric", "123456@qq.com"), ("letters", "ni@example.org"),
+                            ("mixed", "user42@mail-2.example.com.cn"), ("keypad", "908571@qq.com"),
+                            ("right_shift", "123456@QQ.Example.CN")] {
+      let client = KeyboardProbeClient(), controller = newController(client)
+      controller.activateServer(client.proxy)
+      typeAddressKeys(address, into: client, using: controller, keypad: name == "keypad",
+                      rightShift: name == "right_shift")
+      pump(0.03)
+      check("email_exact_ascii_before_space_" + name,
+            client.committed + client.marked == address && !delegate.panel!.isVisible)
+      typeAddressKeys(" ", into: client, using: controller)
+      check("email_space_commits_without_separator_" + name,
+            client.committed == address && client.marked.isEmpty)
+      check("email_no_document_text_reads_" + name, client.textQueries.isEmpty)
+      typeAddressKeys("ni a.", into: client, using: controller)
+      check("email_resumes_chinese_after_space_" + name,
+            client.committed == address + "你。" && client.marked.isEmpty)
+      controller.deactivateServer(client.proxy)
+    }
+    for (name, typed, expected) in [
+      ("uppercase_account", "Qq123@qq.com ni a.", "Qq123@qq.com你。"),
+      ("ordinary_letters", "support@example.com ni a.", "support@example.com你。"),
+      ("return_does_not_send", "123456@qq.com\rni a.", "123456@qq.com你。"),
+      ("retype_at", "123456@\u{7f}@qq.com ni a.", "123456@qq.com你。"),
+      ("backspace_over_dot", "123456@qq.\u{7f}.com ni a.", "123456@qq.com你。"),
+      ("second_address", "123@qq.com 321@abc.com.cn ni a.", "123@qq.com321@abc.com.cn你。"),
+      ("long_numeric", "1638459123@163.com ni a.", "1638459123@163.com你。"),
+      ("multilevel", "123@foo-bar.qq.example.com.cn ni a.", "123@foo-bar.qq.example.com.cn你。"),
+      ("domain_before_mention", "123@qq.com @ni a.", "123@qq.com@你。"),
+      ("mixed_ascii", "ni22ni3@qq.com ni a.", "ni22ni3@qq.com你。"),
+      ("ordinary_chinese", "ni a.", "你。"),
+      ("standalone_mention", "@ni a.", "@你。"),
+      ("mention_after_space", "123 @ni a.", "123 @你。"),
+      ("mention_after_chinese", "ni a@ni a.", "你@你。"),
+      ("numeric_then_letters", "123ni@qq.com ", "123ni@qq.com"),
+      ("confirmed_chinese_prefix", "ni a123456@qq.com ", "你123456@qq.com"),
+      ("second_space_is_literal", "123456@qq.com  ", "123456@qq.com "),
+      ("chinese_delimiter", "123456@qq.com,ni a.", "123456@qq.com，你。"),
+      ("backspace_domain", "123456@qq.con\u{7f}m ", "123456@qq.com"),
+      ("backspace_through_at", "123456@qq." + String(repeating: "\u{7f}", count: 4) + "ni a.", "123456你。")
+    ] {
+      let client = KeyboardProbeClient(), controller = newController(client)
+      controller.activateServer(client.proxy)
+      typeAddressKeys(typed, into: client, using: controller)
+      check("email_" + name, client.committed == expected && client.marked.isEmpty)
+      controller.deactivateServer(client.proxy)
+    }
+    for exitSelection in [false, true] {
+      let client = KeyboardProbeClient(), controller = newController(client)
+      controller.activateServer(client.proxy)
+      typeAddressKeys("ni ", into: client, using: controller)
+      pump()
+      if exitSelection { typeAddressKeys("\u{7f}", into: client, using: controller) }
+      typeAddressKeys("@qq.com ", into: client, using: controller)
+      check("email_does_not_select_previous_candidate_\(exitSelection)",
+            client.committed == "ni@qq.com" && client.marked.isEmpty && !delegate.panel!.isVisible)
+      controller.deactivateServer(client.proxy)
+    }
+    for prefix in ["123456", "123456@qq."] {
+      let old = KeyboardProbeClient(), next = KeyboardProbeClient(), controller = newController(old)
+      controller.activateServer(old.proxy)
+      typeAddressKeys(prefix, into: old, using: controller)
+      controller.activateServer(next.proxy)
+      controller.deactivateServer(old.proxy)
+      let mention = prefix.contains("@") ? "" : "@"
+      typeAddressKeys(mention + "ni a.", into: next, using: controller)
+      check("email_clears_on_handoff_" + (mention.isEmpty ? "domain" : "account"),
+            next.committed == mention + "你。" && next.marked.isEmpty)
+      controller.deactivateServer(next.proxy)
+    }
+    do {
+      let client = KeyboardProbeClient(), controller = newController(client)
+      controller.activateServer(client.proxy)
+      NotificationCenter.default.post(name: .init("SquirrelEnhancedDevSetASCIIModeNotification"), object: true)
+      typeAddressKeys("123456@qq.com ", into: client, using: controller)
+      check("email_explicit_ascii_preserves_space", client.committed == "123456@qq.com " && client.marked.isEmpty)
+      NotificationCenter.default.post(name: .init("SquirrelEnhancedDevSetASCIIModeNotification"), object: false)
+      controller.deactivateServer(client.proxy)
+    }
+    for securePrefix in [true, false] {
+      let client = KeyboardProbeClient(), controller = newController(client)
+      controller.activateServer(client.proxy)
+      KeyboardProbeSecurity.secure = securePrefix
+      typeAddressKeys("123", into: client, using: controller)
+      KeyboardProbeSecurity.secure = !securePrefix
+      typeAddressKeys("@", into: client, using: controller)
+      KeyboardProbeSecurity.secure = false
+      typeAddressKeys("ni a.", into: client, using: controller)
+      check("email_secure_input_bypasses_" + (securePrefix ? "account" : "at"),
+            client.committed == "123@你。" && client.marked.isEmpty && client.textQueries.isEmpty)
+      controller.deactivateServer(client.proxy)
+    }
+    for (name, flags) in [("plain", NSEvent.ModifierFlags()), ("control", .control), ("command", .command)] {
+      let client = KeyboardProbeClient(), controller = newController(client)
+      controller.activateServer(client.proxy)
+      typeAddressKeys("123@qq.", into: client, using: controller)
+      _ = controller.handle(event("\u{f702}", code: 123, modifiers: flags), client: client.proxy)
+      typeAddressKeys("ni a.", into: client, using: controller)
+      check("email_arrow_resets_" + name, client.committed == "123@qq.你。" && client.marked.isEmpty)
+      controller.deactivateServer(client.proxy)
+    }
+    for prefix in ["123", "123@qq."] {
+      let client = KeyboardProbeClient(), controller = newController(client)
+      controller.activateServer(client.proxy)
+      typeAddressKeys(prefix, into: client, using: controller)
+      controller.commitComposition(client.proxy)
+      let mention = prefix.contains("@") ? "" : "@"
+      typeAddressKeys(mention + "ni a.", into: client, using: controller)
+      check("email_same_client_reset_" + (mention.isEmpty ? "domain" : "account"),
+            client.committed == prefix + mention + "你。" && client.marked.isEmpty)
+      controller.deactivateServer(client.proxy)
+    }
+    for prefix in ["", "123@qq.com "] {
+      let client = KeyboardProbeClient(), controller = newController(client)
+      controller.activateServer(client.proxy)
+      typeAddressKeys(prefix, into: client, using: controller)
+      for flags in [NSEvent.ModifierFlags.shift, []] {
+        let key = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: flags,
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil,
+          characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 56)!
+        _ = controller.handle(key, client: client.proxy)
+      }
+      typeAddressKeys("ni ", into: client, using: controller)
+      check("email_shift_tap_" + (prefix.isEmpty ? "ordinary" : "after_address"),
+            client.committed == (prefix.isEmpty ? "" : "123@qq.com") + "ni " && client.marked.isEmpty)
+      NotificationCenter.default.post(name: .init("SquirrelEnhancedDevSetASCIIModeNotification"), object: false)
+      controller.deactivateServer(client.proxy)
+    }
+#if PUBLIC_EMAIL_PROBE
+    do {
+      let client = KeyboardProbeClient(), controller = newController(client)
+      controller.activateServer(client.proxy)
+      typeAddressKeys("123@qq.com;ni a.", into: client, using: controller)
+      check("email_semicolon", client.committed == "123@qq.com；你。" && client.marked.isEmpty)
+      controller.deactivateServer(client.proxy)
+    }
+    metrics["default_schema"] = "luna_pinyin"
+#else
 #if CANDIDATE_RECOVERY_PROBE
+    // A scroll outside the candidate panel does not necessarily blur the host.
+    // Exercise the monitor callback without observing actual system events.
+    for action in ["space", "letter", "palette", "pending", "fallback"] {
+      let client = KeyboardProbeClient(), controller = newController(client)
+      client.geometryAvailable = action != "fallback"
+      controller.activateServer(client.proxy)
+      for c in "ni" { _ = send(controller, client, String(c)) }
+      _ = send(controller, client, " ", code: 49)
+      if action != "pending" {
+        pump()
+        check("panel_invalidated_initial_visible_" + action, delegate.panel!.isVisible)
+      }
+      if action == "palette" || action == "pending" { controller.hidePalettes() }
+      else { controller.candidatePositionRecovery.simulateTargetChange() }
+      pump()
+      check("panel_invalidated_keeps_composition_" + action,
+            !delegate.panel!.isVisible && client.marked == "ni" && client.committed.isEmpty)
+      check("panel_invalidated_rejects_late_click_" + action,
+            !controller.selectCandidate(0) && client.committed.isEmpty && client.marked == "ni")
+      if action == "letter" {
+        for c in "hao" { _ = send(controller, client, String(c)) }
+      }
+      _ = send(controller, client, " ", code: 49); pump()
+      check("panel_invalidated_requires_new_space_" + action,
+            delegate.panel!.isVisible && client.committed.isEmpty && client.fallback.isEmpty)
+      if action == "palette" {
+        check("panel_accepts_mouse_after_reopen", controller.selectCandidate(0))
+      } else {
+        _ = send(controller, client, "a")
+      }
+      check("panel_invalidated_selects_only_after_reopen_" + action,
+            client.committed == (action == "letter" ? "你好" : "你") && client.fallback.isEmpty)
+      controller.deactivateServer(client.proxy)
+    }
+    do {
+      let client = KeyboardProbeClient(), controller = newController(client)
+      controller.activateServer(client.proxy)
+      for c in "ni" { _ = send(controller, client, String(c)) }
+      _ = send(controller, client, " ", code: 49)
+      _ = send(controller, client, " ", code: 49)
+      pump()
+      check("double_space_before_panel_paint_still_confirms_once",
+            client.committed == "你" && client.fallback.isEmpty && !delegate.panel!.isVisible)
+      controller.deactivateServer(client.proxy)
+    }
     do {
       let original = KeyboardProbeClient(), controller = newController(KeyboardProbeClient())
       controller.activateServer(original.proxy)
@@ -613,10 +995,49 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
       let controller = newController(first)
       controller.activateServer(first.proxy)
       _ = send(controller, first, "n"); _ = send(controller, first, "i"); _ = send(controller, first, " ", code:49)
+      rotated.marked = first.marked // two proxies reporting the same field's marked range
       _ = send(controller, rotated, "=", code:24)
       pump(0.05)
       check("rotated_host_proxy_replaces_coalesced_work_without_stalling", rotated.geometryQueries > 0 && first.geometryQueries == 0 && delegate.panel!.isVisible)
+      controller.deactivateServer(first.proxy)
+      check("retired_proxy_blur_cannot_end_live_composition", first.committed.isEmpty &&
+            rotated.committed.isEmpty && rotated.marked == "ni" && delegate.panel!.isVisible)
       controller.deactivateServer(rotated.proxy)
+    }
+    for useProxy in [false, true] {
+      let client = KeyboardProbeClient(), controller = newController(client)
+      controller.activateServer(client.proxy)
+      var released = true
+      for c in "nihao" {
+        weak var callbackClient: KeyboardProbeClient?
+        weak var callbackProxy: AnyObject?
+        autoreleasepool {
+          let temporary = KeyboardProbeClient()
+          temporary.marked = client.marked
+          let incoming: Any = useProxy ? KeyboardProbeWrapClient(temporary) : temporary
+          callbackClient = temporary
+          callbackProxy = incoming as AnyObject
+          _ = controller.handle(event(String(c)), client: incoming)
+          client.marked = temporary.marked
+        }
+        released = released && callbackClient == nil && callbackProxy == nil
+      }
+      check("successive_callback_proxies_released_after_each_key_\(useProxy)", released)
+      _ = send(controller, client, " ", code:49); _ = send(controller, client, "a")
+      check("successive_callback_proxies_preserve_composition_\(useProxy)", client.committed == "你好" && client.fallback.isEmpty)
+      controller.deactivateServer(client.proxy)
+    }
+    do {
+      let client = KeyboardProbeClient(), controller = newController(client)
+      controller.activateServer(client.proxy)
+      for c in "nihao" {
+        autoreleasepool {
+          _ = controller.handle(event(String(c)), client: KeyboardProbeWrapClient(client))
+        }
+      }
+      _ = send(controller, client, " ", code:49); _ = send(controller, client, "a")
+      check("same_client_rotating_proxies_preserve_composition", client.committed == "你好" && client.fallback.isEmpty)
+      controller.deactivateServer(client.proxy)
     }
     // Controlled AX transport, actual recovery coordinator/controller/panel.
     // No live field, Accessibility permission request, document read or write.
@@ -821,6 +1242,23 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
       controller.deactivateServer(client.proxy)
     }
 #if VOICE_LIFECYCLE_PROBE
+    for action in ["cancel", "disconnect"] {
+      let previous=VoiceIdentity(generation:11), next=VoiceIdentity(generation:12)
+      let panel=EnhancementPreview.shared
+      panel.clear()
+      panel.begin(previous,showPreview:false)
+      EnhancementDeployment.shared.deliverVoice(VoiceUpdate(identity:previous,phase:.ready,text:"fixture",complete:true))
+      check("unowned_voice_draft_ready_" + action,panel.hasRecoverableDraft)
+      panel.begin(next,showPreview:false)
+      check("unowned_voice_draft_hidden_while_recording_" + action,!panel.hasRecoverableDraft)
+      if action == "cancel" {
+        EnhancementDeployment.shared.deliverVoice(VoiceUpdate(identity:next,phase:.cancelled,text:"",complete:false))
+      } else {
+        EnhancementDeployment.shared.helperDisconnected()
+      }
+      check("unowned_voice_draft_recoverable_after_" + action,panel.hasRecoverableDraft)
+      panel.clear()
+    }
     do {
       let first=KeyboardProbeClient(), second=KeyboardProbeClient()
       let a=newController(first), b=newController(second)
@@ -840,6 +1278,7 @@ final class KeyboardProbeClient: NSObject, IMKTextInput {
       check("frontend_timeout_retires_owner_without_insertion",!a.enhancementIsBusy() && first.committed.isEmpty)
       a.deactivateServer(first.proxy); b.deactivateServer(second.proxy)
     }
+#endif
 #endif
     let report: [String: Any] = ["status": checks.allSatisfy { $0["passed"] as? Bool == true } ? "PASS" : "FAIL",
       "checks": checks, "metrics": metrics, "real_rime_version": api.get_version().map { String(cString: $0) } ?? "unknown",

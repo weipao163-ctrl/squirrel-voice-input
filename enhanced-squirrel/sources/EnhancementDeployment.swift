@@ -17,12 +17,15 @@ final class EnhancementDeployment {
     // A disconnected Helper can never deliver the missing terminal event.
     // Retire every controller's owner, including inactive windows.
     for controller in controllers.allObjects { controller.enhancementVoiceUnavailable() }
+    // The IMK controller may already have been released. In that case no
+    // owner can finish the pending preview or unlock the previous draft.
+    EnhancementPreview.shared.cancelPending()
     cancelLetterTest()
   }
   func deliverVoice(_ value:VoiceUpdate) {
     let owners = controllers.allObjects.filter { $0.enhancementOwnsVoice(value.identity) }
     for owner in owners { owner.voiceReceived(value) }
-    if owners.isEmpty && value.phase != .cancelled {
+    if owners.isEmpty {
       var draft = value
       if value.phase == .ready { draft.phase = .review; draft.message = "原输入会话已结束；只保留草稿，没有自动插入。" }
       EnhancementPreview.shared.update(draft)

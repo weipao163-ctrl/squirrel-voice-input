@@ -4,7 +4,7 @@
 schema:
   schema_id: luna_pinyin
   name: 朙月拼音
-  version: '0.31.enhanced-public-20261124'
+  version: '0.31.enhanced-public-20261226'
   author:
     - 佛振 <chen.sst@gmail.com>
   description: |
@@ -62,6 +62,7 @@ engine:
     - script_translator
   filters:
     - lua_filter@*pinyin_typo_filter
+    - lua_filter@*selection_rank
     - simplifier@zh_hant
     - simplifier@zh_hans
     - simplifier@zh_hant_hk
@@ -85,6 +86,12 @@ translator:
     - xform/([nl])v/$1v/
     - xform/([nl])ue/$1ve/
     - xform/(?<=[A-Z])\s(?=[A-Z])//
+
+# 只保存明确改选的偏好，保留原有 luna_pinyin 学习库。
+selection_rank:
+  dictionary: squirrel_public_pinyin
+  user_dict: luna_pinyin_selection_rank
+  enable_user_dict: true
 
 typo_reference:
   dictionary: squirrel_public_pinyin

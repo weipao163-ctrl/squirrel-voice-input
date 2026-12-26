@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <objc/runtime.h>
 #import <Carbon/Carbon.h>
 #import <mach/mach.h>
 #import <sys/resource.h>
@@ -9,6 +10,11 @@ id KeyboardProbeWrapClient(id client) {
   NSConnection *connection = [NSConnection new];
   id proxy = [NSDistantObject proxyWithLocal:client connection:connection];
   [proxy setProtocolForProxy:@protocol(IMKTextInput)];
+  // A local NSDistantObject does not keep its connection alive. Real IMK
+  // owns the transport. Give the test proxy the same lifetime guarantee
+  // across per-event autorelease pools without retaining it globally.
+  static char connectionKey;
+  objc_setAssociatedObject(proxy, &connectionKey, connection, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   return proxy;
 }
 

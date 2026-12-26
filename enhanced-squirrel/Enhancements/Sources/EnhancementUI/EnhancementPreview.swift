@@ -42,6 +42,7 @@ public final class EnhancementPreview {
   private var anchor:NSRect?
   private var atCaret=false
   private var drafts=VoiceDraftStore()
+  public var onDiscard:(()->Void)?
   private var replacementNotice=false
   private var dismissTimer:Timer?
   private let dismissInterval:TimeInterval
@@ -119,7 +120,7 @@ public final class EnhancementPreview {
     copy.isEnabled=false; discard.isEnabled=false; footer.isHidden=true
     setHeader("正在连接",symbol:"mic",duration:0,level:0)
     setText("按住说话，松开后输入",placeholder:true)
-    setDetail(replacementNotice ? "本次录音将替换上一条未复制草稿，不保存历史。" : "")
+    setDetail(replacementNotice ? "有新结果后才会替换上一条草稿。" : "")
     resize()
     // Warn before sending begin without a modal dialog or delaying key-up.
     if showPreview || replacementNotice { position(); panel.orderFrontRegardless() }
@@ -128,7 +129,7 @@ public final class EnhancementPreview {
   public func update(_ value:VoiceUpdate) {
     guard drafts.accept(value.identity,phase:value.phase,text:value.text,complete:value.complete) else { return }
     dismissTimer?.invalidate(); dismissTimer=nil
-    if value.phase == .cancelled { clear(); return }
+    if value.phase == .cancelled { hideAndResetPanel(); return }
     let title:String, icon:String
     switch value.phase {
     case .preparing: title="正在连接"; icon="mic"
@@ -141,21 +142,26 @@ public final class EnhancementPreview {
     }
     setHeader(title,symbol:icon,duration:value.duration,level:value.phase == .recording ? value.level : 0)
     meter.isHidden=value.phase != .recording
-    let emptyText=value.phase == .finalizing ? "录音已停止，正在等待最终结果…" : "按住说话，松开后输入"
+    let terminal=[VoicePhase.ready,.review,.failed].contains(value.phase)
+    let emptyText=terminal ? "本次没有可用文字" :
+      (value.phase == .finalizing ? "录音已停止，正在等待最终结果…" : "按住说话，松开后输入")
     setText(drafts.text.isEmpty ? emptyText : drafts.text,placeholder:drafts.text.isEmpty)
-    copy.isEnabled=drafts.canCopy; discard.isEnabled=drafts.canCopy
-    footer.isHidden = !drafts.canCopy
+    // A prior draft must not appear automatically in a new input target.
+    let currentDraft=drafts.recoverable?.identity == value.identity
+    copy.isEnabled=currentDraft; discard.isEnabled=currentDraft
+    footer.isHidden = !currentDraft
     var explanation=""
-    if [.ready,.review,.failed].contains(value.phase) {
-      explanation=drafts.text.isEmpty ? "尚无可恢复文字" : (drafts.complete ? "完整结果 · 未自动输入的草稿" : "临时草稿 · 可能不完整")
+    if terminal {
+      if currentDraft { explanation=drafts.complete ? "完整结果 · 未自动输入的草稿" : "临时草稿 · 可能不完整" }
+      else { explanation=drafts.canCopy ? "上一条草稿仍可恢复。" : "尚无可恢复文字" }
       if !value.message.isEmpty { explanation += "\n"+value.message }
-    } else if replacementNotice { explanation="上一条草稿已被本次录音替换，不保存历史。" }
+    } else if replacementNotice { explanation="有新结果后才会替换上一条草稿。" }
     setDetail(explanation); resize()
     if !value.showPreview && ![.review,.failed].contains(value.phase) {
       panel.orderOut(nil); return // Recovery remains accessible when live preview is off.
     }
     position(); panel.orderFrontRegardless()
-    if [.ready,.review,.failed].contains(value.phase) { scheduleDismiss() }
+    if terminal { scheduleDismiss() }
   }
   private func setHeader(_ title:String,symbol icon:String,duration:Double,level:Double) {
     state.stringValue=title
@@ -219,9 +225,24 @@ public final class EnhancementPreview {
       caret:atCaret && anchorScreen != nil ? validAnchor : nil)
     panel.setFrameOrigin(frame.origin)
   }
+  public func cancel(_ identity:VoiceIdentity) {
+    guard drafts.accept(identity,phase:.cancelled,text:"",complete:false) else { return }
+    hideAndResetPanel()
+  }
+  public func cancelPending() {
+    if let identity=drafts.identity { cancel(identity) }
+  }
+  public func clear(ifCurrent identity:VoiceIdentity) {
+    guard drafts.identity == identity else { return }
+    clear()
+  }
   public func clear() {
+    drafts.clear()
+    hideAndResetPanel()
+  }
+  private func hideAndResetPanel() {
     dismissTimer?.invalidate(); dismissTimer=nil
-    drafts.clear(); text.string=""; state.stringValue=""; setDetail("")
+    text.string=""; state.stringValue=""; setDetail("")
     copy.isEnabled=false; discard.isEnabled=false; footer.isHidden=true
     replacementNotice=false; anchor=nil; panel.orderOut(nil)
   }
@@ -229,18 +250,18 @@ public final class EnhancementPreview {
   // Automatic dismissal hides the panel, not its terminal draft. The input
   // method menu can restore it without inserting text or stealing focus.
   public func showDraft() {
-    guard drafts.canCopy else { return }
+    guard let draft=drafts.recoverable else { return }
     dismissTimer?.invalidate(); dismissTimer=nil
     setHeader("已保留草稿",symbol:"doc.text",duration:0,level:0)
-    setText(drafts.text,placeholder:false)
-    setDetail(drafts.complete ? "完整结果 · 未自动输入的草稿" : "临时草稿 · 可能不完整")
+    setText(draft.text,placeholder:false)
+    setDetail(draft.complete ? "完整结果 · 未自动输入的草稿" : "临时草稿 · 可能不完整")
     copy.isEnabled=true; discard.isEnabled=true; footer.isHidden=false
     resize(); position(); panel.orderFrontRegardless()
   }
   public func notice(_ message:String) {
     dismissTimer?.invalidate(); dismissTimer=nil
     setHeader("语音输入",symbol:"info.circle",duration:0,level:0)
-    if drafts.text.isEmpty { setText(message,placeholder:true); setDetail("") }
+    if drafts.text.isEmpty && footer.isHidden { setText(message,placeholder:true); setDetail("") }
     else { setDetail(message) }
     resize(); position(); panel.orderFrontRegardless()
     scheduleDismiss()
@@ -251,11 +272,12 @@ public final class EnhancementPreview {
     }
   }
   @objc private func copyDraft() {
-    guard drafts.canCopy else { return }
-    NSPasteboard.general.clearContents(); NSPasteboard.general.setString(drafts.text,forType:.string)
+    guard let draft=drafts.recoverable else { return }
+    NSPasteboard.general.clearContents(); NSPasteboard.general.setString(draft.text,forType:.string)
   }
   @objc private func discardDraft() {
-    drafts.discard(); text.string=""; copy.isEnabled=false; discard.isEnabled=false
-    footer.isHidden=true; panel.orderOut(nil)
+    drafts.discard()
+    hideAndResetPanel()
+    onDiscard?()
   }
 }

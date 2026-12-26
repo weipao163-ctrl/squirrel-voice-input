@@ -547,7 +547,7 @@ struct SettingsView: View {
               }.disabled(!model.canCopyTestDraft)
               Button("丢弃测试草稿") { model.discardTestDraft() }.disabled(model.preview.isEmpty)
             }
-            Text("丢弃草稿只清除文字并抑制本次迟到文本，不结束仍按住的测试；松开或 Esc 才停止/取消。新测试会替换上一条草稿，不保存历史。").font(.caption)
+            Text("松开结束测试，Esc 取消本次测试。获得新结果后才会替换上一条草稿。丢弃草稿会清除保留的文字并忽略本次迟到的结果，录音继续到松开或取消为止。").font(.caption)
           }.formStyle(.grouped).padding()
         }.tabItem { Text("语音输入设置") }.tag(1)
         ScrollView { DiagnosticSettingsView(model:model) }.tabItem { Text("诊断与隐私") }.tag(2)

@@ -38,8 +38,8 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
   private let testPreviewPanel=EnhancementPreview(title:"语音输入测试 · 实时预览")
   private var testPreviewAtCaret=false
   private var testDrafts=VoiceDraftStore()
-  private var replacedTestDraft=false
-  var canCopyTestDraft:Bool { testDrafts.canCopy }
+  private var protectingTestDraft=false
+  var canCopyTestDraft:Bool { !preview.isEmpty && (testDrafts.canCopy || previewIsComplete) }
   @Published var level = 0.0
   @Published private(set) var localPCMSamples=0
   private var localMicrophoneTimer:Timer?
@@ -99,7 +99,6 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
   private var active:VoiceSession?
   private let sessionFactory:VoiceSessionFactory
   private var activeID: VoiceIdentity?
-  private var discardPreviewSession: VoiceIdentity?
   private var testSession = false
   private var testAudio: AudioCapture?
   private var stoppingLocalAudio = false
@@ -153,6 +152,7 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
     store = SettingsStore(url: base.appendingPathComponent("settings.json"))
     rimeDirectory = base.appendingPathComponent("Rime")
     super.init()
+    testPreviewPanel.onDiscard={ [weak self] in self?.discardTestDraft() }
     do { saved = try store.load(); draft = saved; retrySavedCredentialIfNeeded(forProduction:true) }
     catch {
       // Preserve the failed primary file. A known-valid fallback is read-only,
@@ -403,7 +403,7 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
     return window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
   }
   func discardTestDraft() {
-    testDrafts.discard(); preview=""; previewIsComplete=false
+    testDrafts.discard(); protectingTestDraft=false; preview=""; previewIsComplete=false
     invalidateTestEditorTarget(); testPreviewPanel.clear()
     // Discarding text does not pretend to stop the held audio test. Its late
     // updates remain suppressed until a NEW accepted test identity begins.
@@ -654,25 +654,26 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
   }
   private func start(identity:VoiceIdentity,settings:VoiceSettings,key:String?,test:Bool,pressUptime:TimeInterval? = nil,intoTestEditor:Bool = false) {
     cancelConnectionCheck()
-    activeID = identity; discardPreviewSession = nil; testSession = test
+    activeID = identity; testSession = test
     if test { beginTestPresentation(identity:identity,intoTestEditor:intoTestEditor,settings:settings) }
     else { testInsertion=nil; testPreviewPanel.clear() }
-    if test { replacedTestDraft=testDrafts.begin(identity) }
-    else { testDrafts.clear(); replacedTestDraft=false }
+    if test { protectingTestDraft=testDrafts.begin(identity) }
+    else { testDrafts.clear(); protectingTestDraft=false }
     preview=""; previewIsComplete=false
     diagnosticStore.begin(identity); diagnostic=nil; pendingVoicePresentation=nil
     let stream=sessionFactory(identity,settings,test,test ? nil : saved.revision,pressUptime) { [weak self] update, snapshot in
       guard let self, self.activeID == update.identity else { return }
       _ = self.diagnosticStore.accept(snapshot)
-      let discard = self.discardPreviewSession == update.identity || (self.testSession && update.phase == .cancelled)
       if self.testSession {
-        if discard { self.testDrafts.discard() }
         if self.testDrafts.accept(update.identity,phase:update.phase,text:update.text,complete:update.complete) {
-          self.preview=self.testDrafts.text; self.previewIsComplete=self.testDrafts.complete
+          self.preview=self.testDrafts.recoverable?.text ?? self.testDrafts.text
+          self.previewIsComplete=self.testDrafts.recoverable?.complete ?? self.testDrafts.complete
         }
       } // Production text is routed only to the native preview, never the GUI test result.
       var status = "\(update.phase.title) · \(String(format: "%.1f", update.duration)) 秒\n\(update.message)"
-      if self.testSession && self.replacedTestDraft { status += "\n上一条测试草稿已被本次录音替换，不保存历史。" }
+      if self.testSession && self.protectingTestDraft, let saved=self.testDrafts.recoverable, saved.identity != update.identity {
+        status += "\n本次没有新结果，已保留上一条测试草稿。"
+      }
       self.pendingVoicePresentation=(update.level,status)
       if self.testSession || self.settingsPresentationVisible { self.refreshVoicePresentation() }
       if self.testSession { self.renderTestVoiceUpdate(update) }
@@ -711,7 +712,7 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
     DispatchQueue.main.async {
       if self.testSession && self.activeID == id { return }
       self.productionAdmission.close(id,receivedAt:ProcessInfo.processInfo.systemUptime)
-      if !self.testSession && self.activeID == id { self.discardPreviewSession = id; self.active?.cancel(); self.preview = "" }
+      if !self.testSession && self.activeID == id { self.active?.cancel(); self.preview = "" }
     }
   }
   func lease(_ identity: Data) {
@@ -769,7 +770,10 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
         voiceTestText=editor.string
         voiceTestHint="完整最终文字已输入测试框，可继续编辑或再次按住热键输入。"
         status += "\n完整结果已插入本窗口测试框。"
-        testPreviewPanel.clear()
+        // Leave the current result copyable in Settings, but never restore
+        // already inserted text after the next interrupted recording.
+        if testDrafts.identity == update.identity { testDrafts.clear() }
+        testPreviewPanel.clear(ifCurrent:update.identity)
       } else {
         display.phase = .review; display.message="测试框焦点、文字或光标已改变；结果保留为草稿，没有自动插入。"
         voiceTestHint=display.message; testPreviewPanel.update(display)
@@ -817,7 +821,7 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
       return
     case .cancel(let id):
       guard testHoldOwner.finish(id) else { return }
-      discardPreviewSession = activeID; discardTestDraft(); stopAll(cancel:true); return
+      stopAll(cancel:true); return
     case .start(let id): pressID = id
     }
     guard active == nil, testAudio == nil,
@@ -843,7 +847,7 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
         start(identity: VoiceIdentity(generation: UInt64.random(in: 1...UInt64.max)), settings: settings, key: key,
               test:true,intoTestEditor:intoTestEditor)
         if settings.model.isLocal { status = "使用 Apple 本地听写，识别结果仅供本窗口测试。" }
-        else { status = "显式按住云测试：使用当前表单快照\(hasUnsavedChanges ? "（尚未保存）" : "（已保存）")；上传音频并可能计费，结果仅供本窗口测试。" + (replacedTestDraft ? "上一条测试草稿将被替换，不保存历史。" : "") }
+        else { status = "显式按住云测试：使用当前表单快照\(hasUnsavedChanges ? "（尚未保存）" : "（已保存）")；上传音频并可能计费，结果仅供本窗口测试。" + (protectingTestDraft ? "有新结果后才会替换上一条测试草稿。" : "") }
       } else {
         let audio = AudioCapture(); testAudio = audio
         localPCMSamples=0
@@ -971,7 +975,14 @@ final class HelperModel: NSObject, ObservableObject, HelperCommands {
   func stopAll(cancel: Bool) {
     localMicrophoneTimer?.invalidate(); localMicrophoneTimer=nil
     invalidateTestEditorTarget(); testEditorController.cancelLifecycle()
-    if cancel { testPreviewPanel.clear() }
+    if cancel, testSession, let identity=activeID {
+      testPreviewPanel.cancel(identity)
+      // Seal immediately. The session may finish asynchronously after Esc.
+      if testDrafts.accept(identity,phase:.cancelled,text:"",complete:false) {
+        preview=testDrafts.recoverable?.text ?? ""
+        previewIsComplete=testDrafts.recoverable?.complete ?? false
+      }
+    } else if cancel { testPreviewPanel.clear() }
     productionAdmission.revokePending(at:ProcessInfo.processInfo.systemUptime)
     if !testSession, let identity=activeID {
       productionAdmission.close(identity,receivedAt:ProcessInfo.processInfo.systemUptime)

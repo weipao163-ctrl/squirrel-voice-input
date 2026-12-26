@@ -15,13 +15,48 @@ final class SquirrelInputController: IMKInputController {
   private static var unknownAppCnt: UInt = 0
 
   private weak var client: IMKTextInput?
-  private weak var previousActivationClient: IMKTextInput?
+  private var proxyMark: EditorMark?
+  // Different proxies can report identical IDs and marked ranges. Only
+  // compare the exact mark we own, never selected or surrounding text.
+  private struct EditorMark: Equatable {
+    let identifier: String
+    let range: NSRange
+    init?(_ editor: IMKTextInput, length: Int) {
+      guard length > 0, !IsSecureEventInputEnabled() else { return nil }
+      let range = editor.markedRange()
+      guard range.location >= 0, range.location <= Int.max - length, range.length == length,
+            let identifier: String = editor.uniqueClientIdentifierString(), !identifier.isEmpty else { return nil }
+      self.identifier = identifier
+      self.range = range
+    }
+    func matches(_ expected: String, in editor: IMKTextInput) -> Bool {
+      guard !IsSecureEventInputEnabled(), expected.utf16.count == range.length else { return false }
+      var actual = NSRange.empty
+      guard let value = editor.string(from: range, actualRange: &actual),
+            actual == range, !IsSecureEventInputEnabled() else { return false }
+      return value.utf16.elementsEqual(expected.utf16)
+    }
+  }
+  // Several blur callbacks may be outstanding. Keep only weak proxy keys.
+  // A late callback can finish that editor's own mark once, for a short time.
+  private final class RetiredEditor {
+    var pending: (raw: String, preedit: String, mark: EditorMark, deadline: TimeInterval)?
+    func hold(_ raw: String, preedit: String, mark: EditorMark) {
+      pending = (raw, preedit, mark, ProcessInfo.processInfo.systemUptime + 1)
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.pending = nil }
+    }
+  }
+  private let retiredEditors = NSMapTable<AnyObject, RetiredEditor>(
+    keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
   private weak var applicationClient: IMKTextInput?
   private var applicationIdentifier: String?
   private let rimeAPI: RimeApi_stdbool = rime_get_api_stdbool().pointee
   private var preedit: String = ""
   private var selRange: NSRange = .empty
   private var caretPos: Int = 0
+  private var email = EmailInput()
+  private var emailClickCount: UInt32 = 0
+  private var emailUsedShift = false
   private var lastModifiers: NSEvent.ModifierFlags = .init()
   private var session: RimeSessionId = 0
   private var schemaId: String = ""
@@ -40,6 +75,7 @@ final class SquirrelInputController: IMKInputController {
   private var startupEvents: [NSEvent] = []
   private var startupText = ""
   private var startupClient: IMKTextInput?
+  private var startupMark: EditorMark?
   private var startupTimer: Timer?
   private var startupStarted: TimeInterval = 0
   private var startupSource: String?
@@ -91,15 +127,24 @@ final class SquirrelInputController: IMKInputController {
     // Return true to consume the key event; return false to pass it to the client app.
     var handled = false
 
-    if let incoming = sender as? IMKTextInput, !(event.type == .keyUp && isPreviousClient(sender)) {
-      reconcileStartupInput(with: incoming)
-      self.client = incoming
+    var changedProxy = false
+    if let incoming = sender as? IMKTextInput, event.type != .keyUp,
+       event.type == .keyDown || retiredEditors.object(forKey: incoming) == nil {
+      changedProxy = incoming !== client
+      adoptEditor(incoming)
+    }
+    defer {
+      // A callback-scoped proxy can disappear with this stack frame.
+      // Keep metadata only, and never query the stable typing path.
+      if changedProxy, proxyMark == nil, let client, !preedit.isEmpty {
+        proxyMark = EditorMark(client, length: preedit.utf16.count)
+      }
     }
     // IMK can activate an auxiliary client after the editor's controller.
     // Actual input delivery is stronger evidence than activation ordering.
     // Key-up alone must not let a late release reclaim another editor's UI.
     claimInputPresentation(for: event)
-    if !ensureRimeSession() { return deferStartupInput(event) }
+    if !ensureRimeSession() { resetEmail(); return deferStartupInput(event) }
     if !startupEvents.isEmpty { replayStartupInput() }
     if let app = inputApplicationIdentifier(client), currentApp != app {
       currentApp = app
@@ -108,11 +153,13 @@ final class SquirrelInputController: IMKInputController {
 
     if enhancementHandle(event) {
       if event.type == .flagsChanged { lastModifiers = modifiers }
+      if event.type == .keyDown && !event.isARepeat { resetEmail() }
       return true
     }
 
     switch event.type {
     case .flagsChanged:
+      if !changes.intersection([.control, .option, .command, .capsLock]).isEmpty { resetEmail() }
       if lastModifiers == modifiers {
         handled = true
         break
@@ -140,6 +187,12 @@ final class SquirrelInputController: IMKInputController {
       // Process releases first because some modifier releases arrive with the next keydown.
       var buffer = [(keycode: UInt32, modifier: UInt32)]()
       for flag in [NSEvent.ModifierFlags.shift, .control, .option, .command] where changes.contains(flag) {
+        // A shifted character handled here (especially Shift+2) never reached
+        // ascii_composer. Its release must not be mistaken for a Shift tap.
+        if flag == .shift && emailUsedShift {
+          emailUsedShift = false
+          if !modifiers.contains(.shift) { continue }
+        }
         if modifiers.contains(flag) {
           buffer.append((keycode: rimeKeycode, modifier: rimeModifiers))
         } else {
@@ -154,6 +207,10 @@ final class SquirrelInputController: IMKInputController {
       rimeUpdate()
 
     case .keyDown:
+      let byte = event.characters.flatMap { $0.utf8.count == 1 ? $0.utf8.first : nil }
+      if email.tracking || byte == 64, let result = handleEmail(event, byte: byte) {
+        return result
+      }
       // Let client apps handle Command shortcuts.
       if modifiers.contains(.command) {
         break
@@ -180,11 +237,20 @@ final class SquirrelInputController: IMKInputController {
         if rimeKeycode != 0 {
           let rimeModifiers = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
           let consumedBefore = enhancementProperty("_letter_selection_consumed")
+          let possibleDigit = byte.map { (48...57).contains($0) } == true && !enhancementComposing()
           handled = processKey(rimeKeycode, modifiers: rimeModifiers)
           if consumedBefore != enhancementProperty("_letter_selection_consumed") {
             letterRepeats.accepted(code: event.keyCode)
           }
-          rimeUpdate()
+          let inserted = rimeUpdate()
+          // A digit may be committed by Rime or passed directly to the host.
+          // Never treat a letter that selected a Chinese candidate as a prefix.
+          if let byte, (possibleDigit || !handled), EmailInput.alphanumeric(byte),
+             (!handled || inserted == byte), !enhancementComposing(),
+             emailAllowed(event) {
+            if !email.tracking { emailClickCount = Self.mouseDownCount }
+            email.recordInsertedAccountByte()
+          }
         }
       }
 
@@ -195,7 +261,80 @@ final class SquirrelInputController: IMKInputController {
     return handled
   }
 
+  // A click can relocate the caret without a new IMK client or activation.
+  // Only check the mouse event counter during this gesture, never query the
+  // host for the text before its caret or install a keyboard monitor.
+  private static var mouseDownCount: UInt32 {
+    CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown) &+
+      CGEventSource.counterForEventType(.combinedSessionState, eventType: .rightMouseDown)
+  }
+
+  private func resetEmail() {
+    email = EmailInput()
+    emailUsedShift = false
+  }
+
+  private func emailAllowed(_ event: NSEvent) -> Bool {
+    client != nil && event.modifierFlags.intersection([.command, .option, .control, .function]).isEmpty &&
+      (schemaId == "rime_ice" || schemaId == BundledLetterDefaults.schema ||
+       EnhancementBridge.shared.settings.letters[schemaId]?.enabled == true) &&
+      !rimeAPI.get_option(session, "ascii_mode") && !IsSecureEventInputEnabled()
+  }
+
+  // Only consume our own unconverted suffix, never an already selected
+  // Chinese segment. The displayed preedit can be a full-width placeholder.
+  private func pendingAccount() -> String? {
+    guard let input = rimeAPI.get_input(session), input.pointee != 0 else { return "" }
+    let raw = String(cString: input)
+    guard rimeAPI.get_caret_pos(session) == raw.utf8.count else { return nil }
+    if enhancementProperty("_letter_selection_phase") == "literal" {
+      return enhancementProperty("_letter_selection_literal_text")
+    }
+    var context = RimeContext_stdbool.rimeStructInit()
+    guard rimeAPI.get_context(session, &context) else { return nil }
+    defer { _ = rimeAPI.free_context(&context) }
+    guard context.composition.sel_start == 0 else { return nil }
+    return raw
+  }
+
+  // nil routes the key through Rime, false passes it to the host exactly once.
+  private func handleEmail(_ event: NSEvent, byte: UInt8?) -> Bool? {
+    guard emailAllowed(event) else { resetEmail(); return nil }
+    if email.tracking && emailClickCount != Self.mouseDownCount { resetEmail() }
+    if event.keyCode == 51 && !enhancementComposing() && email.tracking {
+      let wasDomain = email.inDomain
+      email.backspace()
+      return wasDomain ? false : nil
+    }
+    guard let byte else { resetEmail(); return nil }
+    if email.inDomain {
+      switch email.typeDomain(byte) {
+      case .insert:
+        if event.modifierFlags.contains(.shift) { emailUsedShift = true }
+        commit(string: String(UnicodeScalar(byte)))
+        return true
+      case .finish:
+        letterRepeats.accepted(code: event.keyCode)
+        return true
+      case .normal: return nil
+      }
+    }
+    if byte == 64, let pending = pendingAccount(), email.start(pending: pending) {
+      emailClickCount = Self.mouseDownCount
+      emailUsedShift = event.modifierFlags.contains(.shift)
+      clearChord()
+      if !pending.isEmpty { rimeAPI.clear_composition(session) }
+      commit(string: pending + "@")
+      return true
+    }
+    if !(48...57).contains(byte) { resetEmail() }
+    return nil
+  }
+
   func selectCandidate(_ index: Int) -> Bool {
+    // A late mouse-up must not select through an already dismissed window.
+    guard let panel = NSApp.squirrelAppDelegate.panel, panel.isVisible,
+          panel.inputController === self, EnhancementBridge.shared.input === self else { return false }
     let success = rimeAPI.select_candidate_on_current_page(session, index)
     if success {
       rimeUpdate()
@@ -243,30 +382,72 @@ final class SquirrelInputController: IMKInputController {
       SquirrelKeycode.modifierKeycodes.contains(event.keyCode) &&
       CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(event.keyCode))) else { return }
     if let previous = EnhancementBridge.shared.input as? SquirrelInputController {
-      previous.cancelPanelPositionUpdate()
+      previous.dismissCandidatePanel()
       previous.enhancementInvalidated()
-      if let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === previous { panel.hide() }
     }
     cancelPanelPositionUpdate()
     EnhancementBridge.shared.input = self
     CandidatePositionStatistics.shared.increment("input_owner_recovered")
   }
 
-  private func isPreviousClient(_ sender: Any?) -> Bool {
-    guard let sender = sender as? IMKTextInput, let client else { return false }
-    return sender !== client && sender === previousActivationClient
+  private func adoptEditor(_ incoming: IMKTextInput) {
+    reconcileStartupInput(with: incoming)
+    guard incoming !== client else { return }
+    resetEmail()
+    retiredEditors.removeObject(forKey: incoming)
+
+    // Some hosts use a new proxy on every key. Only ask about marks on
+    // proxy changes during a live composition, never on ordinary typing.
+    let live = session != 0 && rimeAPI.find_session(session)
+    let raw = live ? rimeAPI.get_input(session).map { String(cString: $0) } ?? "" : ""
+    let old = client
+    let retired = RetiredEditor()
+    if let old { retiredEditors.setObject(retired, forKey: old) }
+    if !raw.isEmpty {
+      let length = preedit.utf16.count
+      let previous = old == nil ? proxyMark : old.flatMap { EditorMark($0, length: length) }
+      if let previous, !currentApp.isEmpty, inputApplicationIdentifier(incoming) == currentApp,
+         let mark = EditorMark(incoming, length: length), mark.identifier == previous.identifier,
+         mark.range.location == previous.range.location, mark.matches(preedit, in: incoming) {
+        proxyMark = mark
+        client = incoming
+        return
+      }
+      if old != nil, let previous { retired.hold(raw, preedit: preedit, mark: previous) }
+      clearChord()
+      rimeAPI.clear_composition(session)
+      preedit = ""
+      dismissCandidatePanel()
+    }
+    proxyMark = nil
+    client = incoming
+  }
+
+  private func finishRetiredEditor(_ sender: Any?) -> Bool {
+    guard let old = sender as? IMKTextInput, old !== client,
+          let retired = retiredEditors.object(forKey: old) else { return false }
+    guard let pending = retired.pending else { return true }
+    retired.pending = nil // claim once before a potentially reentrant host call
+    if ProcessInfo.processInfo.systemUptime <= pending.deadline,
+       EditorMark(old, length: pending.mark.range.length) == pending.mark,
+       pending.mark.matches(pending.preedit, in: old),
+       ProcessInfo.processInfo.systemUptime <= pending.deadline,
+       retiredEditors.object(forKey: old) === retired, old !== client, !IsSecureEventInputEnabled() {
+      old.insertText(pending.raw, replacementRange: .empty)
+    }
+    return true
   }
 
   override func activateServer(_ sender: Any!) {
     // IMK can deliver the first key before activation, or send a late blur
     // from the old proxy after this controller has moved to a new editor.
-    if let incoming = sender as? IMKTextInput {
-      if let client, client !== incoming { previousActivationClient = client }
-      reconcileStartupInput(with: incoming)
+    if let incoming = sender as? IMKTextInput { adoptEditor(incoming) }
+    // The shared panel and any queued presentation belong to the old target.
+    if let previous = EnhancementBridge.shared.input as? SquirrelInputController, previous !== self {
+      previous.resetEmail()
+      previous.dismissCandidatePanel()
     }
-    cancelPanelPositionUpdate()
-    // The shared panel's last anchor belongs to the previous input target.
-    NSApp.squirrelAppDelegate.panel?.hide()
+    dismissCandidatePanel()
     enhancementInvalidated()
     inputGeneration &+= 1
     self.client ?= sender as? IMKTextInput
@@ -304,8 +485,8 @@ final class SquirrelInputController: IMKInputController {
     } else {
       lastModifiers.remove(.capsLock)
     }
-    if startupEvents.isEmpty { preedit = "" }
     let ready = ensureRimeSession()
+    if startupEvents.isEmpty && (!ready || rimeAPI.get_input(session)?.pointee == 0) { preedit = "" }
     applyInputScriptMode()
     if ready && !startupEvents.isEmpty { replayStartupInput() }
     if session != 0 {
@@ -339,7 +520,7 @@ final class SquirrelInputController: IMKInputController {
   }
 
   override func deactivateServer(_ sender: Any!) {
-    guard !isPreviousClient(sender) else { return }
+    guard !finishRetiredEditor(sender) else { return }
     enhancementInvalidated()
     inputGeneration &+= 1
     physicalKeys.lostLifecycle()
@@ -347,21 +528,32 @@ final class SquirrelInputController: IMKInputController {
     rimeAPI.set_property(session, "_letter_selection_reset", UUID().uuidString)
     hidePalettes()
     commitComposition(sender)
-    previousActivationClient = client
-    client = nil
+    if let client { retiredEditors.setObject(RetiredEditor(), forKey: client) }
+    client = nil; proxyMark = nil
     applicationClient = nil; applicationIdentifier = nil
   }
 
   override func hidePalettes() {
+    dismissCandidatePanel()
+    super.hidePalettes()
+  }
+
+  private func dismissCandidatePanel() {
     cancelPanelPositionUpdate()
     if let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self {
       panel.hide()
     }
-    super.hidePalettes()
+    // Scrolling outside the panel or a host palette dismissal can hide it
+    // without a focus change. Revoke the Lua gate but keep the composition.
+    // Merely rescheduling geometry (paging, arrows) must not revoke it.
+    guard session != 0, rimeAPI.find_session(session),
+          enhancementProperty("_letter_selection_phase") == "selecting" else { return }
+    rimeAPI.set_property(session, "_letter_selection_reset", UUID().uuidString)
   }
 
   override func commitComposition(_ sender: Any!) {
-    guard !isPreviousClient(sender) else { return }
+    guard !finishRetiredEditor(sender) else { return }
+    resetEmail()
     if !startupEvents.isEmpty { finishStartupInput(commitRaw: true); return }
     self.client ?= sender as? IMKTextInput
     if session != 0 {
@@ -624,22 +816,37 @@ private extension SquirrelInputController {
     }
     startupEvents.append(event); startupText += text
     show(preedit: startupText, selRange: NSRange(location: 0, length: startupText.utf16.count), caretPos: startupText.utf16.count)
+    if startupEvents.count == 1 { startupMark = EditorMark(client, length: startupText.utf16.count) }
     return true
   }
 
   private func clearStartupInput() {
     startupTimer?.invalidate(); startupTimer = nil
     startupEvents.removeAll(keepingCapacity: true); startupText = ""; startupClient = nil; startupSource = nil
+    startupMark = nil
     preedit = ""
   }
 
   private func reconcileStartupInput(with incoming: IMKTextInput) {
     guard let target = startupClient else { return }
-    if IsSecureEventInputEnabled() {
-      clearStartupInput()
-    } else if incoming !== target || SquirrelInstaller.currentInputSourceID() != startupSource {
-      finishStartupInput(commitRaw: true)
+    guard !IsSecureEventInputEnabled() else { clearStartupInput(); return }
+    let sameSource = SquirrelInstaller.currentInputSourceID() == startupSource
+    if incoming !== target {
+      // A queued prefix has no Rime session yet. Bind it to the original
+      // field before transferring to a replacement proxy or finishing it.
+      guard let first = startupMark, let mark = EditorMark(target, length: startupText.utf16.count),
+            mark.identifier == first.identifier, mark.range.location == first.range.location else {
+        clearStartupInput(); return
+      }
+      if sameSource, let app = inputApplicationIdentifier(incoming), !app.isEmpty,
+         app == target.bundleIdentifier(), EditorMark(incoming, length: mark.range.length) == mark,
+         mark.matches(startupText, in: incoming) {
+        startupClient = incoming
+        return
+      }
+      guard mark.matches(startupText, in: target) else { clearStartupInput(); return }
     }
+    if incoming !== target || !sameSource { finishStartupInput(commitRaw: true) }
   }
 
   private func finishStartupInput(commitRaw: Bool) {
@@ -701,6 +908,7 @@ private extension SquirrelInputController {
   }
 
   func destroySession() {
+    resetEmail()
     cancelPanelPositionUpdate()
     if session != 0 {
       _ = rimeAPI.destroy_session(session)
@@ -744,22 +952,27 @@ private extension SquirrelInputController {
     return handled
   }
 
-  func rimeConsumeCommittedText() {
+  private func rimeConsumeCommittedText() -> UInt8? {
     var commitText = RimeCommit.rimeStructInit()
     if rimeAPI.get_commit(session, &commitText) {
+      defer { _ = rimeAPI.free_commit(&commitText) }
       if let text = commitText.text {
-        commit(string: String(cString: text))
+        let inserted = String(cString: text)
+        commit(string: inserted)
+        return inserted.utf8.count == 1 ? inserted.utf8.first : nil
       }
-      _ = rimeAPI.free_commit(&commitText)
     }
+    return nil
   }
 
   // Preserve reserved comment marks when librime requests a UI-only refresh.
-  func rimeUpdate(clearReservedComments: Bool = true) {
+  // Return only a single committed ASCII byte when available. In particular,
+  // distinguishing a committed digit from a candidate needs no document read.
+  @discardableResult func rimeUpdate(clearReservedComments: Bool = true) -> UInt8? {
     if clearReservedComments {
       specialCommentIndices = [:]
     }
-    rimeConsumeCommittedText()
+    let inserted = rimeConsumeCommittedText()
 
     var status = RimeStatus_stdbool.rimeStructInit()
     if rimeAPI.get_status(session, &status) {
@@ -870,6 +1083,7 @@ private extension SquirrelInputController {
     if let update = letterSettings.flush(composing:enhancementComposing()) {
       applyLetterSettings(update)
     }
+    return inserted
   }
 
   func commit(string: String) {
@@ -953,9 +1167,8 @@ private extension SquirrelInputController {
         CandidatePositionStatistics.shared.increment("stale_display_work_released"); return
       }
       self.candidatePositionRecovery.startMonitoring { [weak self] in
-        guard let self else { return }
-        self.cancelPanelPositionUpdate()
-        if let panel = NSApp.squirrelAppDelegate.panel, panel.inputController === self { panel.hide() }
+        guard let self, self.panelRequest == request, self.inputGeneration == generation else { return }
+        self.dismissCandidatePanel()
       }
       if self.panelRetrying {
         self.presentPanel(at: self.candidatePositionRecovery.cached(bundle: self.inputApplicationIdentifier(client) ?? ""), source: "cache")
@@ -1081,6 +1294,7 @@ private extension SquirrelInputController {
     guard let enableASCII = notification.object as? Bool else { return }
     guard session != 0 && rimeAPI.find_session(session) else { return }
 
+    resetEmail()
     rimeAPI.set_option(session, "ascii_mode", enableASCII)
     rimeUpdate()
   }
@@ -1142,10 +1356,10 @@ extension SquirrelInputController: EnhancementInput {
       // Side-specific hardware state; aggregate Option/Shift flags cannot prove release.
     } else if event.type == .keyDown || event.type == .keyUp { down = event.type == .keyDown }
     else { return false }
-    if event.type == .keyDown && code == 53 && voiceIdentity != nil && !voiceTerminal {
-      if let identity = voiceIdentity, let data = try? Wire.encode(identity) { EnhancementBridge.shared.helper?.cancel(data) }
+    if event.type == .keyDown && code == 53 && !voiceTerminal, let identity = voiceIdentity {
+      if let data = try? Wire.encode(identity) { EnhancementBridge.shared.helper?.cancel(data) }
       voiceTarget?.invalidate(); voiceTerminal = true; voiceLease?.invalidate()
-      physicalKeys.cancel(); EnhancementPreview.shared.clear(); return true
+      physicalKeys.cancel(); EnhancementPreview.shared.cancel(identity); return true
     }
     let candidateBinding = binding?.codes.contains(code) == true
     let settings = EnhancementBridge.shared.settings
@@ -1202,6 +1416,7 @@ extension SquirrelInputController: EnhancementInput {
     return false
   }
   private func enhancementReserveVoice(settings:Settings,pressUptime:TimeInterval, mouseAnchor: MouseVoiceAnchorChecking? = nil) {
+    resetEmail()
     let identity = VoiceIdentity(generation:inputGeneration)
     voiceIdentity = identity; voiceTarget = nil; voiceStopRelay.begin(identity)
     voiceFromMouse = mouseAnchor != nil
@@ -1369,6 +1584,7 @@ extension SquirrelInputController: EnhancementInput {
     }
   }
   func enhancementInvalidated() {
+    resetEmail()
     EnhancementBridge.shared.cancelMouseVoice(ownedBy: self)
     guard let identity = voiceIdentity, !voiceTerminal else { return }
     if voiceCapturePending {
@@ -1459,7 +1675,7 @@ extension SquirrelInputController: EnhancementInput {
       voiceTarget?.invalidate()
       withExtendedLifetime(client) { commit(string:value.text) }
       voiceDiagnosticReceipt(value.identity,decision:.nativeCallReturned)
-      EnhancementPreview.shared.clear(); voiceTerminal = true; voiceTarget = nil; return
+      EnhancementPreview.shared.clear(ifCurrent: value.identity); voiceTerminal = true; voiceTarget = nil; return
     }
     var display = value
     display.phase = .review; display.message = "目标/位置无法再次证实；没有自动插入，文本仅作草稿。"

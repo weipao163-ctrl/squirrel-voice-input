@@ -173,10 +173,41 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate, SPUSta
   func startRime(fullCheck: Bool) {
     print("Initializing la rime...")
     rimeAPI.initialize(nil)
-    if rimeAPI.start_maintenance(fullCheck) {
+    if rimeAPI.start_maintenance(fullCheck || needsPublicRankUpgrade(shared: Bundle.main.sharedSupportURL, user: SquirrelApp.userDir)) {
       _ = rimeAPI.deploy_config_file("squirrel.yaml", "config_version")
     }
     scheduleDictionaryWarmup()
+  }
+
+  // A normal maintenance check can skip an updated bundled schema when the
+  // installed cache is newer than the package. Match Rime's source timestamp
+  // (integer seconds), not the build date or the presence of a user patch.
+  func needsPublicRankUpgrade(shared: URL?, user: URL) -> Bool {
+    let files = FileManager.default
+    let name = "luna_pinyin.schema.yaml"
+    guard let shared,
+          files.fileExists(atPath: shared.appendingPathComponent("lua/selection_rank.lua").path),
+          files.fileExists(atPath: shared.appendingPathComponent("squirrel_public_pinyin.dict.yaml").path),
+          !files.fileExists(atPath: user.appendingPathComponent(name).path),
+          files.fileExists(atPath: user.appendingPathComponent("build/" + name).path),
+          let modified = try? shared.appendingPathComponent(name).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return false }
+    let cached = SquirrelConfig()
+    guard cached.open(schemaID: "luna_pinyin", baseConfig: nil),
+          cached.getString("translator/dictionary") == "squirrel_public_pinyin",
+          cached.getString("schema/version")?.contains(".enhanced-public-") == true,
+          cached.getString("selection_rank/user_dict") == nil,
+          let stamp = cached.getString("__build_info/timestamps/luna_pinyin.schema").flatMap(Int64.init),
+          stamp != Int64(modified.timeIntervalSince1970) else { return false }
+    // A disabled schema may have an old cache indefinitely. Never force a
+    // redeploy of the user's other schemes on every launch in that case.
+    var list = RimeSchemaList()
+    guard rimeAPI.get_schema_list(&list) else { return false }
+    defer { rimeAPI.free_schema_list(&list) }
+    guard let items = list.list, list.size <= 512 else { return false }
+    return (0..<Int(list.size)).contains { index in
+      guard let id = items[index].schema_id else { return false }
+      return String(cString: id) == "luna_pinyin"
+    }
   }
 
   // Keep the shared dictionary handles alive between windows. The empty
